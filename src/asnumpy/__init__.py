@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         promote_types,
         result_type,
     )
+    from ._fusion import compile
     from ._types import (
         ArrayLike,
         AxisLike,
@@ -234,6 +235,7 @@ _NUMPY_DTYPE_NAMES = {
 }
 
 _LAZY_MAPPING = {
+    "compile": "._fusion",
     # .array
     "arange": ".array",
     "roll": ".array",

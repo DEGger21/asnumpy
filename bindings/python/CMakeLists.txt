@@ -62,3 +62,20 @@ target_link_libraries(_core
 install(TARGETS _core
         LIBRARY DESTINATION "asnumpy"
         COMPONENT python)
+
+option(ASNUMPY_ENABLE_FUSION "Build experimental Ascend C pair kernels for 910B" OFF)
+if(ASNUMPY_ENABLE_FUSION)
+    find_program(BISHENG_EXECUTABLE bisheng HINTS "${ASCEND_CANN_PATH}/bin" REQUIRED)
+    set(pair_src "${CMAKE_SOURCE_DIR}/csrc/fusion/elementwise.asc")
+    set(pair_obj "${CMAKE_CURRENT_BINARY_DIR}/asnumpy_fused_pair.o")
+    add_custom_command(
+        OUTPUT "${pair_obj}"
+        COMMAND "${BISHENG_EXECUTABLE}" -x asc --npu-arch=dav-2201 -O2 -fPIC
+                -c "${pair_src}" -o "${pair_obj}"
+        DEPENDS "${pair_src}"
+        VERBATIM)
+    set_source_files_properties("${pair_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    set_property(SOURCE module.cpp APPEND PROPERTY COMPILE_DEFINITIONS ASNUMPY_ENABLE_FUSION)
+    target_sources(_core PRIVATE bind_fusion.cpp "${pair_obj}")
+    target_link_libraries(_core PRIVATE ascendc_runtime)
+endif()

@@ -30,6 +30,9 @@ void bind_logic(pybind11::module_& logic);
 void bind_random(pybind11::module_& random);
 void bind_sorting(pybind11::module_& sorting);
 void bind_testing(pybind11::module_& testing);
+#ifdef ASNUMPY_ENABLE_FUSION
+void bind_fusion(pybind11::module_& module);
+#endif
 void bind_utils(pybind11::module_& utils);
 namespace asnumpy {
 void bind_statistics(pybind11::module_& statistics);
@@ -93,4 +96,7 @@ PYBIND11_MODULE(_core, module) {
     asnumpy::bind_nn(nn);
     bind_testing(testing);
     bind_utils(module);
+#ifdef ASNUMPY_ENABLE_FUSION
+    bind_fusion(module);
+#endif
 }
