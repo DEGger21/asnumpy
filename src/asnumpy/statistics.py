@@ -51,15 +51,36 @@ def std(
     Array results stay on the device. Scalar results retain the NumPy dtype.
     Complex inputs and in-place output are unsupported.
     """
+    return _dispersion(a, axis, dtype, out, ddof, keepdims, root=True)
+
+
+def var(
+    a: ArrayLike,
+    axis: AxisLike = None,
+    dtype: DTypeLike = None,
+    out=None,
+    ddof: int = 0,
+    keepdims: bool = False,
+) -> ndarray | np.floating:
+    """Two-pass variance for real arrays. Only scalar results cross to the host.
+
+    Supports integral ddof and a floating-point accumulator. In-place output,
+    complex inputs and masked reductions are not supported.
+    """
+    return _dispersion(a, axis, dtype, out, ddof, keepdims, root=False)
+
+
+def _dispersion(a, axis, dtype, out, ddof, keepdims, *, root):
+    name = "std" if root else "var"
     if out is not None:
-        raise NotImplementedError("std does not support out")
+        raise NotImplementedError(f"{name} does not support out")
     x = _ensure_ndarray(a)
     if x.dtype.kind == "c":
-        raise TypeError("std does not support complex inputs")
+        raise TypeError(f"{name} does not support complex inputs")
     default = np.float64 if x.dtype.kind in "biu" else x.dtype
     target = np.dtype(default if dtype is None else dtype)
     if target.kind != "f":
-        raise TypeError("std requires a floating-point dtype")
+        raise TypeError(f"{name} requires a floating-point dtype")
     ddof = operator.index(ddof)
     if axis is None:
         axes = tuple(range(x.ndim))
@@ -83,18 +104,26 @@ def std(
     for i in axes:
         count *= x.shape[i]
     if ddof >= count:
-        warnings.warn("Degrees of freedom <= 0 for slice", RuntimeWarning, stacklevel=2)
+        warnings.warn("Degrees of freedom <= 0 for slice", RuntimeWarning, stacklevel=3)
     data = x.astype(target, copy=False)
-    if target == np.float64 or ddof >= count or count == 0:
-        result = _std_from_mean(data, axes, count, ddof, keepdims)
+    if not root and target == np.float16:
+        data = data.astype(np.float32)
+    if not root or target == np.float64 or ddof >= count or count == 0:
+        result = _variance_from_mean(data, axes, count, ddof, keepdims)
+        if root:
+            from .math import sqrt
+
+            result = sqrt(result)
     else:
         result = ndarray(_std(data, axes, ddof, keepdims))
+    if not root and result.dtype != target:
+        result = result.astype(target)
     if result.ndim == 0:
         return target.type(result.to_numpy()[()])
     return result
 
 
-def _std_from_mean(
+def _variance_from_mean(
     x: ndarray, axes: tuple[int, ...], count: int, ddof: int, keepdims: bool
 ) -> ndarray:
     """Keep double precision and degenerate reductions on the device.
@@ -103,7 +132,6 @@ def _std_from_mean(
     slice with no degrees of freedom. Explicit centering preserves 0 / 0.
     """
     from .array import asarray, full
-    from .math import sqrt
 
     shape = tuple(
         1 if i in axes else size for i, size in enumerate(x.shape) if keepdims or i not in axes
@@ -126,4 +154,4 @@ def _std_from_mean(
         variance = (
             variance * asarray(count, dtype=x.dtype) / asarray(max(0, count - ddof), dtype=x.dtype)
         )
-    return sqrt(variance).reshape(shape)
+    return variance.reshape(shape)

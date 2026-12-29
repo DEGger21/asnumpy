@@ -187,7 +187,7 @@ if TYPE_CHECKING:
     )
     from .nn import softmax
     from .sorting import argmax, argmin, argsort, sort
-    from .statistics import mean, std
+    from .statistics import mean, std, var
     from .utils import broadcast_shape, ndarray
 
 
@@ -387,6 +387,7 @@ _LAZY_MAPPING = {
     # .statistics
     "std": ".statistics",
     "mean": ".statistics",
+    "var": ".statistics",
     # .nn
     "softmax": ".nn",
     # .io
