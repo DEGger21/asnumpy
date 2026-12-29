@@ -1,9 +1,9 @@
-# NumPilot migration and AsNumpy pair fusion on Ascend 910B
+# NumPilot migration and AsNumpy fusion on Ascend 910B
 
-NumPilot translates NumPy source into an AsNumpy function. AsNumpy can recognize two
-short sequences in that function and execute each sequence in a single Ascend C
-kernel. NumPilot stays outside the AsNumpy runtime and needs no changes for this
-experiment.
+NumPilot translates NumPy source into an AsNumpy function. The first two
+examples here illustrate single-kernel execution. The current compiler also
+partitions longer graphs and supports row broadcasts and map reductions.
+See [the scientific benchmark and design notes](scientific-fusion.md).
 
 ## Reproduce the experiment
 
@@ -43,9 +43,9 @@ print(forward.fusion_info())
 eager_result = forward.__wrapped__(x, gain, bias)
 ```
 
-The matcher accepts exactly three positional inputs in expression order, two
-nested calls or a single intermediate assignment, and optionally the three
-input conversion guards emitted by the pinned NumPilot revision.
+The compiler supports straight-line pure functions with single assignments
+and optional input conversion guards. The examples below use the two original
+pair expressions and a separate variance example.
 
 | Program | Migrated expression | Device tasks per call |
 | --- | --- | --- |
@@ -59,15 +59,11 @@ because this version of NumPilot predates `ap.var`. The implementation accepts
 real inputs, integer `ddof` and a floating-point result dtype. It does not
 support `out`, complex inputs or masked reductions.
 
-Fusion requires three nonempty FP32 device arrays of identical shape, dense
-row-major storage, 32-byte-aligned addresses and at most 2²⁸ elements each.
-NumPilot's input guards also allow host ndarrays. Unsupported layouts,
-broadcasts, extra statements, unknown source, keyword calls and builds without
-the kernel use the original function. A device error propagates without replay.
-The kernel retains the intermediate in vector memory and rounds after each
-FP32 operation. Division may differ slightly from NumPy.
+A vector group accepts up to three nonempty, dense, 32-byte-aligned FP32
+arrays of at most 2²⁸ elements. Matrix inputs can reuse last-axis vectors.
+Unsupported functions remain eager. Device errors propagate without replay.
 
-## One measurement on 910B3
+## Historical pair-only measurement at commit `2f78bee`
 
 The baseline runs the same migrated function with separate AsNumpy operators.
 Times below are median wall-clock microseconds for 512 × 128 FP32 inputs.
