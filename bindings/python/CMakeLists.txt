@@ -63,7 +63,7 @@ install(TARGETS _core
         LIBRARY DESTINATION "asnumpy"
         COMPONENT python)
 
-option(ASNUMPY_ENABLE_FUSION "Build experimental Ascend C pair kernels for 910B" OFF)
+option(ASNUMPY_ENABLE_FUSION "Build experimental Ascend C fusion kernels for 910B" OFF)
 if(ASNUMPY_ENABLE_FUSION)
     find_program(BISHENG_EXECUTABLE bisheng HINTS "${ASCEND_CANN_PATH}/bin" REQUIRED)
     set(pair_src "${CMAKE_SOURCE_DIR}/csrc/fusion/elementwise.asc")

@@ -76,7 +76,10 @@ def test_migrated_uploads():
 def test_fallback():
     run = ap.compile(_affine)
     x, a, b = (ap.ndarray.from_numpy(t) for t in _inputs((8, 16)))
-    for args in ((x, a[0], b), (x.astype(np.float16), a.astype(np.float16), b.astype(np.float16))):
+    for args in (
+        (x, ap.ndarray.from_numpy(np.ones((8, 1), dtype=np.float32)), b),
+        (x.astype(np.float16), a.astype(np.float16), b.astype(np.float16)),
+    ):
         np.testing.assert_array_equal(run(*args).to_numpy(), _affine(*args).to_numpy())
     np.testing.assert_array_equal(run(x, a, b=b).to_numpy(), _affine(x, a, b).to_numpy())
     assert run.fusion_info() == {"fused": 0, "fallback": 3}
@@ -113,6 +116,7 @@ def test_no_native_support(monkeypatch):
     assert run.fusion_info()["fallback"] == 1
 
 
+@pytest.mark.skipif(not hasattr(_core, "_fusion_program"), reason="native fusion disabled")
 def test_launch_error_is_not_replayed(monkeypatch):
     def fail(*args):
         raise RuntimeError("device failure")
@@ -152,3 +156,120 @@ def test_numpilot_entry(name, monkeypatch):
         np.testing.assert_allclose(actual, reference, rtol=5e-6, atol=1e-6)
     fused = 2 if name != "variance" and hasattr(_core, "_fused_pair") else 0
     assert run.fusion_info() == {"fused": fused, "fallback": 2 - fused}
+
+
+def _composite(x, y):
+    tmp = ap.subtract(x, y)
+    return ap.exp(ap.negative(ap.square(tmp)))
+
+
+def _mae(x, y):
+    return ap.mean(ap.absolute(ap.subtract(x, y)), axis=0, keepdims=True)
+
+
+def _normalized(x):
+    avg = ap.mean(x, axis=0, keepdims=True)
+    diff = ap.subtract(x, avg)
+    var = ap.mean(
+        ap.square(ap.subtract(x, ap.mean(x, axis=0, keepdims=True))), axis=0, keepdims=True
+    )
+    return ap.divide(diff, ap.add(ap.sqrt(var), ap.full((1, 1), 1, dtype=np.float32)))
+
+
+def _long(x):
+    a = ap.absolute(x)
+    b = ap.add(a, x)
+    c = ap.square(b)
+    d = ap.sqrt(c)
+    e = ap.add(d, a)
+    f = ap.sqrt(e)
+    g = ap.square(f)
+    h = ap.negative(g)
+    i = ap.exp(h)
+    return ap.square(ap.absolute(i))
+
+
+def _nonzero_axis(x, y):
+    return ap.mean(ap.absolute(ap.subtract(x, y)), axis=1, keepdims=True)
+
+
+def _operator_syntax(x, y, z):
+    return (x * y + z) - x
+
+
+def test_unsupported_axis():
+    run = ap.compile(_nonzero_axis)
+    x, y, _ = map(ap.ndarray.from_numpy, _inputs((3, 5)))
+    np.testing.assert_allclose(run(x, y).to_numpy(), _nonzero_axis(x, y).to_numpy())
+    assert run.fusion_info()["fallback"] == 1
+
+
+@pytest.mark.parametrize("width", [1, 4, 9, 128, 2055])
+@pytest.mark.parametrize("row", [True, False])
+def test_row_broadcast(width, row):
+    x, a, b = _inputs((11, width))
+    a = a[:1] if row else a[0]
+    b = b[0]
+    for fn, ref in (
+        (_affine, x * a + b),
+        (_normalize, (x - a) / b),
+        (_operator_syntax, x * a + b - x),
+    ):
+        run = ap.compile(fn)
+        actual = run(*map(ap.ndarray.from_numpy, (x, a, b))).to_numpy()
+        np.testing.assert_allclose(actual, ref, rtol=2e-6, atol=2e-7)
+        assert run.fusion_info()["fused"] == int(hasattr(_core, "_fusion_program"))
+
+
+@pytest.mark.parametrize("n", [1, 3, 8, 2047, 2048, 2051, 65539, 1048579])
+def test_vector_and_reduce(n):
+    x, y, _ = _inputs((n,))
+    a, b = map(ap.ndarray.from_numpy, (x, y))
+    for fn, ref in (
+        (_mae, np.mean(np.abs(x - y), keepdims=True)),
+        (_composite, np.exp(-np.square(x - y))),
+    ):
+        run = ap.compile(fn)
+        actual = run(a, b).to_numpy()
+        np.testing.assert_allclose(actual, ref, rtol=5e-6, atol=1e-6)
+        assert actual.shape == ref.shape
+        if hasattr(_core, "_fusion_program"):
+            assert len(run.fusion_plan()) == 1
+            assert run.fusion_plan()[0]["kind"] == ("map_reduce" if fn is _mae else "vector")
+
+
+@pytest.mark.parametrize("fn", [_normalized, _long])
+def test_shared_subexpressions_and_partition(fn):
+    x = ap.ndarray.from_numpy(_inputs((65, 32))[0])
+    run = ap.compile(fn)
+    np.testing.assert_allclose(run(x).to_numpy(), fn(x).to_numpy(), rtol=5e-6, atol=1e-6)
+    if hasattr(_core, "_fusion_program"):
+        groups = run.fusion_plan()
+        assert len(groups) >= 2
+        assert all(len(g["ops"]) <= 8 for g in groups)
+        if fn is _normalized:
+            assert sum(g["ops"].count("mean") for g in groups) == 2
+            assert sum(g["ops"].count("subtract") for g in groups) == 1
+
+
+@pytest.mark.skipif(not hasattr(_core, "_fusion_program"), reason="native fusion disabled")
+def test_cache_and_native_validation():
+    run = ap.compile(_composite)
+    for n in (9, 9, 33):
+        x, y, _ = map(ap.ndarray.from_numpy, _inputs((n,)))
+        run(x, y)
+    assert (run.cache_info().hits, run.cache_info().misses) == (1, 2)
+    for codes in ([], [9], [0x60], [0x30], [0x1000], [0] * 9):
+        assert _core._fusion_program(x, y, x, codes, [], 0) is None
+    assert _core._fusion_program(x, y, x, [0], [], 3) is None
+    assert _core._fusion_program(x, y, x, [0], [1.0] * 4, 0) is None
+
+
+@pytest.mark.skipif(not hasattr(_core, "_fusion_program"), reason="native fusion disabled")
+def test_input_guard_cache_and_columns():
+    x, y, _ = _inputs((6, 17))
+    run = ap.compile(_composite)
+    for bias, expected in ((y[0], ["vector"]), (y[:, :1].copy(), ["eager", "vector"])):
+        a, b = map(ap.ndarray.from_numpy, (x, bias))
+        np.testing.assert_allclose(run(a, b).to_numpy(), np.exp(-np.square(x - bias)), rtol=3e-6)
+        assert [step["kind"] for step in run.fusion_plan()] == expected

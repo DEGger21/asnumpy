@@ -14,139 +14,383 @@
 # limitations under the License.
 # *****************************************************************************
 
-
 import ast
 import builtins
 import functools
 import inspect
+import math
 import textwrap
+from collections import Counter
+from typing import NamedTuple
 
 import numpy as np
 
 import asnumpy as ap
 
 from . import _core
-from .math import add, divide, multiply, subtract
+from .array import full
+from .math import absolute, add, divide, exp, multiply, negative, sqrt, square, subtract
+from .statistics import mean
 from .utils import ndarray
 
-# ABI order in csrc/fusion/elementwise.asc. Each pair is (inner, outer).
-_PAIRS = (("multiply", "add"), ("subtract", "divide"))
-_OPS = {"add": add, "multiply": multiply, "subtract": subtract, "divide": divide}
+# Opcode order is shared with Evaluate in csrc/fusion/elementwise.asc.
+_VECTOR = ("add", "subtract", "multiply", "divide", "absolute", "square", "sqrt", "negative", "exp")
+_OPS = dict(
+    zip(
+        (*_VECTOR, "mean", "full"),
+        (add, subtract, multiply, divide, absolute, square, sqrt, negative, exp, mean, full),
+        strict=True,
+    )
+)
+_BINARY = {ast.Add: "add", ast.Sub: "subtract", ast.Mult: "multiply", ast.Div: "divide"}
 
 
-def _tree(statements):
-    return [ast.dump(stmt) for stmt in statements]
+class _Node(NamedTuple):
+    op: str
+    args: tuple
+    attr: tuple = ()
 
 
-def _match(fn):
-    """Admit only two pure calls, optionally preceded by NumPilot's exact upload guards."""
+class _Graph(NamedTuple):
+    arity: int
+    upload: bool
+    nodes: tuple
+
+
+def _dump(stmts):
+    return [ast.dump(stmt) for stmt in stmts]
+
+
+def _lower(expr, names, nodes):
+    if isinstance(expr, ast.Name) and expr.id in names:
+        return names[expr.id]
+    # Stay within the pure, fixed-arity AsNumpy subset. Never run user code to trace.
+    if isinstance(expr, ast.BinOp) and type(expr.op) in _BINARY:
+        op, inputs = _BINARY[type(expr.op)], [expr.left, expr.right]
+    elif (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and isinstance(expr.func.value, ast.Name)
+        and expr.func.value.id == "ap"
+    ):
+        op, inputs = expr.func.attr, expr.args
+    else:
+        raise ValueError
+    attrs = ()
+    if op == "full":
+        if (
+            len(inputs) != 2
+            or len(expr.keywords) != 1
+            or expr.keywords[0].arg != "dtype"
+            or ast.unparse(expr.keywords[0].value) != "np.float32"
+        ):
+            raise ValueError
+        shape = ast.literal_eval(inputs[0])
+        value = ast.literal_eval(inputs[1])
+        if (
+            not isinstance(shape, tuple)
+            or not 1 <= len(shape) <= 2
+            or any(type(v) is not int or v != 1 for v in shape)
+            or type(value) not in (int, float)
+            or not math.isfinite(value)
+            or abs(value) > 3.40282346e38
+        ):
+            raise ValueError
+        attrs = (shape, float(value).hex())
+        inputs = []
+    elif op == "mean":
+        if len(inputs) != 1 or [k.arg for k in expr.keywords] != ["axis", "keepdims"]:
+            raise ValueError
+        axis, keep = (ast.literal_eval(k.value) for k in expr.keywords)
+        if type(axis) is not int or axis != 0 or keep is not True:
+            raise ValueError
+    elif (
+        op not in _VECTOR
+        or len(inputs) != (2 if op in _VECTOR[:4] else 1)
+        or getattr(expr, "keywords", [])
+    ):
+        raise ValueError
+    node = _Node(op, tuple(_lower(x, names, nodes) for x in inputs), attrs)
+    return nodes.setdefault(node, len(nodes))
+
+
+def _capture(fn):
     if not inspect.isfunction(fn) or fn.__closure__ or hasattr(fn, "__wrapped__"):
         return None
     try:
-        nodes = ast.parse(textwrap.dedent(inspect.getsource(fn))).body
-    except (OSError, TypeError, SyntaxError):
-        return None
-    if len(nodes) != 1 or not isinstance(nodes[0], ast.FunctionDef):
-        return None
-    node = nodes[0]
-    args = node.args
-    if (
-        args.posonlyargs
-        or args.vararg
-        or args.kwarg
-        or args.kwonlyargs
-        or args.defaults
-        or len(args.args) != 3
-        or node.name != fn.__name__
-    ):
-        return None
-    names = [arg.arg for arg in args.args]
-    if set(names) & {"np", "ap", "isinstance"}:
-        return None
-    x, a, b = names
-    body = node.body
-    upload = isinstance(body[0], ast.If)
-    if upload:
-        guards = "".join(
-            f"if isinstance({n}, np.ndarray):\n    {n} = ap.ndarray.from_numpy({n})\n"
-            for n in names
-        )
-        if _tree(body[:3]) != _tree(ast.parse(guards).body):
+        (node,) = ast.parse(textwrap.dedent(inspect.getsource(fn))).body
+        if not isinstance(node, ast.FunctionDef) or node.name != fn.__name__:
             return None
-        body = body[3:]
-
-    # Compare syntax only. Never evaluate a user-provided expression while matching.
-    temp = None
-    if len(body) == 2 and isinstance(body[0], ast.Assign):
-        targets = body[0].targets
-        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+        args = node.args
+        if (
+            args.posonlyargs
+            or args.vararg
+            or args.kwarg
+            or args.kwonlyargs
+            or args.defaults
+            or not 1 <= len(args.args) <= 8
+        ):
             return None
-        temp = targets[0].id
-        if temp in (*names, "ap", "np", "isinstance"):
+        names = {arg.arg: i for i, arg in enumerate(args.args)}
+        reserved = {"ap", "np", "isinstance"}
+        if reserved.intersection(names):
             return None
-    for mode, (inner, outer) in enumerate(_PAIRS):
-        first = f"ap.{inner}({x}, {a})"
-        prefix = f"{temp} = {first}\n" if temp else ""
-        expected = f"{prefix}return ap.{outer}({temp or first}, {b})"
-        if _tree(body) == _tree(ast.parse(expected).body):
-            return mode, upload
-    return None
+        arity = len(names)
+        body = node.body
+        if ast.get_docstring(node) is not None:
+            body = body[1:]
+        upload = bool(body and isinstance(body[0], ast.If))
+        if upload:
+            guards = "".join(
+                f"if isinstance({n}, np.ndarray):\n    {n} = ap.ndarray.from_numpy({n})\n"
+                for n in names
+            )
+            if _dump(body[:arity]) != _dump(ast.parse(guards).body):
+                return None
+            body = body[arity:]
+        if not body or not isinstance(body[-1], ast.Return):
+            return None
+        nodes = {_Node("arg", (), (i,)): i for i in range(arity)}
+        for stmt in body[:-1]:
+            if (
+                not isinstance(stmt, ast.Assign)
+                or len(stmt.targets) != 1
+                or not isinstance(stmt.targets[0], ast.Name)
+            ):
+                return None
+            name = stmt.targets[0].id
+            if name in reserved or name in names:
+                return None
+            names[name] = _lower(stmt.value, names, nodes)
+        root = _lower(body[-1].value, names, nodes)
+        graph = tuple(nodes)
+        used = {root}
+        for i in reversed(range(len(graph))):
+            if i in used:
+                used.update(graph[i].args)
+        if len(used) != len(graph) or len(graph) > 256:
+            return None
+        return _Graph(arity, upload, graph)
+    except (OSError, TypeError, SyntaxError, ValueError, OverflowError, RecursionError):
+        return None
 
 
-def _bindings_match(fn, mode, upload):
-    scope = fn.__globals__
-    if scope.get("ap") is not ap or any(
-        getattr(ap, op, None) is not _OPS[op] for op in _PAIRS[mode]
-    ):
-        return False
-    if upload:
-        check = scope.get("isinstance", fn.__builtins__.get("isinstance"))
-        return scope.get("np") is np and check is builtins.isinstance and ap.ndarray is ndarray
-    return True
+class _Step(NamedTuple):
+    output: int
+    inputs: tuple
+    ops: tuple
+    program: tuple = ()
+    constants: tuple = ()
+    reduce: int = 0
+
+
+def _shapes(graph, inputs):
+    shapes = list(inputs)
+    for op, args, attrs in graph.nodes[graph.arity :]:
+        if op == "full":
+            shape = attrs[0]
+        elif op == "mean":
+            shape = (1, *shapes[args[0]][1:])
+        elif len(args) == 1 or shapes[args[0]] == shapes[args[1]]:
+            shape = shapes[args[0]]
+        else:
+            shape = np.broadcast_shapes(*(shapes[i] for i in args))
+        if math.prod(shape) > 1 << 28:
+            raise ValueError
+        shapes.append(shape)
+    return shapes
+
+
+def _pack(nodes, shapes, group, reduce):
+    """Reject a group if its live inputs or their layouts exceed the vector ABI."""
+    order = sorted(group)
+    leaves = sorted({a for i in order for a in nodes[i].args if a not in group})
+    const = [i for i in leaves if nodes[i].op == "full"]
+    arrays = [i for i in leaves if i not in const]
+    if not arrays or len(arrays) > 3 or len(const) > 3 or len(order) > 8:
+        return None
+    shape = shapes[order[-1]]
+    arrays.sort(key=lambda i: shapes[i] != shape)
+    if shapes[arrays[0]] != shape or (reduce and len(shape) != 1):
+        return None
+    for i in arrays[1:]:
+        if shapes[i] != shape and not (
+            len(shape) == 2 and shapes[i] in ((shape[1],), (1, shape[1]))
+        ):
+            return None
+    reg = {k: i for i, k in enumerate(arrays)}
+    reg.update({k: i + 3 for i, k in enumerate(const)})
+    code = []
+    for i in order:
+        args = nodes[i].args
+        code.append(_VECTOR.index(nodes[i].op) | reg[args[0]] << 4 | reg[args[-1]] << 8)
+        reg[i] = 5 + len(code)
+    return tuple(arrays), tuple(code), tuple(float.fromhex(nodes[i].attr[1]) for i in const)
+
+
+def _schedule(graph, inputs):
+    """Grow groups backwards from consumers. Materialize shared producers exactly once."""
+    nodes = graph.nodes
+    shapes = _shapes(graph, inputs)
+    users = Counter(a for node in nodes for a in node.args)
+    steps = []
+    emitted = set(range(graph.arity))
+
+    def visit(root):
+        if root in emitted:
+            return
+        op, args, _ = nodes[root]
+        last = root
+        suffix = ()
+        reduction = 0
+        if op == "sqrt" and users[args[0]] == 1 and nodes[args[0]].op == "mean":
+            last = args[0]
+            suffix = ("sqrt",)
+        if nodes[last].op == "mean":
+            src = nodes[last].args[0]
+            if len(shapes[src]) == 1 and users[src] == 1:
+                reduction = 2 if suffix else 1
+                suffix = ("mean", *suffix)
+                last = src
+            else:
+                last = root
+                suffix = ()
+        group = set()
+        packed = None
+        pending = [last]
+        while pending and len(group) < 8:
+            i = pending.pop()
+            if nodes[i].op not in _VECTOR or (i != last and users[i] > 1):
+                continue
+            candidate = _pack(nodes, shapes, group | {i}, reduction)
+            if candidate is not None:
+                group.add(i)
+                packed = candidate
+                pending.extend(nodes[i].args)
+        # One vector launch, plus a second stage for a reduction. Only fuse
+        # when the group removes at least one dispatch.
+        if packed and len(group) + len(suffix) > 1 + bool(reduction):
+            leaves, code, coeff = packed
+            step = _Step(
+                root,
+                leaves,
+                tuple(nodes[i].op for i in sorted(group)) + suffix,
+                code,
+                coeff,
+                reduction,
+            )
+        else:
+            step = _Step(root, args, (op,))
+        for i in step.inputs:
+            visit(i)
+        steps.append(step)
+        emitted.add(root)
+
+    visit(len(nodes) - 1)
+    return tuple(steps) if any(step.program for step in steps) else ()
+
+
+def _execute(graph, steps, inputs):
+    values = list(inputs) + [None] * (len(graph.nodes) - len(inputs))
+    for step in steps:
+        args = tuple(values[i] for i in step.inputs)
+        if step.program:
+            # Keep the original pair ABI as a fast path for common two-op calls.
+            if step.program in ((0x102, 0x260), (0x101, 0x263)) and not step.reduce:
+                raw = _core._fused_pair(*args, int(step.program[0] == 0x101))
+            else:
+                arrays = args + (args[0],) * (3 - len(args))
+                raw = _core._fusion_program(*arrays, step.program, step.constants, step.reduce)
+            if raw is None:
+                raise RuntimeError("device rejected a scheduled AsNumpy fusion group")
+            value = ndarray(raw)
+        elif step.ops == ("mean",):
+            value = mean(*args, axis=0, keepdims=True)
+        elif step.ops == ("full",):
+            shape, scalar = graph.nodes[step.output].attr
+            value = full(shape, float.fromhex(scalar), dtype=np.float32)
+        else:
+            value = _OPS[step.ops[0]](*args)
+        values[step.output] = value
+    return values[-1]
 
 
 def compile(fn):
-    """Specialize a small AsNumpy function for optional Ascend C fusion.
+    """Compile a pure AsNumpy function into shape-specialized NPU groups.
 
-    Pass the migrated forward function, or use as a decorator. Unsupported
-    calls execute the original function. See docs/numpilot-fusion.md.
+    Accepts NumPilot input guards, single-assignment expressions and a single
+    array return. Unsupported calls stay eager. See docs/numpilot-fusion.md.
     """
     if not callable(fn):
         raise TypeError("compile expects a function")
-    plan = _match(fn)
+    graph = _capture(fn)
     code = getattr(fn, "__code__", None)
+    ops = {node.op for node in graph.nodes if node.op != "arg"} if graph else set()
     counters = {"fused": 0, "fallback": 0}
+    latest = ()
+
+    @functools.lru_cache(maxsize=64)
+    def plan(shapes):
+        try:
+            return _schedule(graph, shapes)
+        except ValueError:
+            return ()
+
+    def compatible(args):
+        if len(args) != graph.arity or fn.__code__ is not code:
+            return False
+        scope = fn.__globals__
+        if scope.get("ap") is not ap or any(getattr(ap, op, None) is not _OPS[op] for op in ops):
+            return False
+        if graph.upload or "full" in ops:
+            if scope.get("np") is not np or ap.ndarray is not ndarray:
+                return False
+        if (
+            graph.upload
+            and scope.get("isinstance", fn.__builtins__.get("isinstance"))
+            is not builtins.isinstance
+        ):
+            return False
+        return all(
+            (type(v) is ndarray or (graph.upload and type(v) is np.ndarray))
+            and v.dtype == np.float32
+            and v.ndim > 0
+            and 0 not in v.shape
+            and math.prod(v.shape) <= 1 << 28
+            for v in args
+        )
 
     @functools.wraps(fn)
     def run(*args, **kwargs):
-        launch = getattr(_core, "_fused_pair", None)
-        if (
-            plan is not None
-            and launch is not None
-            and not kwargs
-            and len(args) == 3
-            and fn.__code__ is code
-            and _bindings_match(fn, *plan)
-        ):
-            mode, upload = plan
-            if all(
-                (type(v) is ndarray or (upload and type(v) is np.ndarray))
-                and v.dtype == np.float32
-                and v.shape == args[0].shape
-                and v.ndim > 0
-                and 0 not in v.shape
-                for v in args
-            ):
-                if upload:
+        nonlocal latest
+        latest = ()
+        if graph and not kwargs and hasattr(_core, "_fused_pair") and compatible(args):
+            steps = plan(tuple(v.shape for v in args))
+            if steps:
+                if graph.upload:
                     args = tuple(
                         ndarray.from_numpy(v) if type(v) is np.ndarray else v for v in args
                     )
-                raw = launch(*args, mode)
-                if raw is not None:
+                if all(_core._fusion_supported(v) for v in args):
+                    result = _execute(graph, steps, args)
+                    latest = steps
                     counters["fused"] += 1
-                    return ndarray(raw)
+                    return result
         counters["fallback"] += 1
         return fn(*args, **kwargs)
 
+    def describe():
+        return [
+            {
+                "output": s.output,
+                "inputs": s.inputs,
+                "ops": s.ops,
+                "kind": "map_reduce" if s.reduce else "vector" if s.program else "eager",
+            }
+            for s in latest
+        ]
+
     run.fusion_info = counters.copy
+    run.fusion_plan = describe
+    run.cache_info = plan.cache_info
     return run

@@ -17,15 +17,18 @@
 #include <asnumpy/utils/npu_array.hpp>
 #include <acl/acl.h>
 #include <cstdint>
+#include <optional>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
-extern "C" int AsNumpyLaunchPair(void*, void*, void*, void*, uint32_t, uint32_t);
-
+extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                    uint64_t, uint64_t, float, float, float, uint32_t);
 namespace {
-bool SupportsPair(const NPUArray& x) {
+bool SupportsArray(const NPUArray& x) {
     constexpr int64_t maxElements = 1LL << 28;
     if (!x.tensorPtr || !x.device_address() || x.aclDtype != ACL_FLOAT ||
         reinterpret_cast<uintptr_t>(x.device_address()) % 32 || x.shape.empty() || x.shape.size() != x.strides.size()) {
@@ -41,27 +44,79 @@ bool SupportsPair(const NPUArray& x) {
     return static_cast<size_t>(stride) == x.tensorSize;
 }
 
-py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, uint32_t mode) {
-    if (mode > 1 || x.shape != a.shape || x.shape != b.shape || !SupportsPair(x) || !SupportsPair(a) ||
-        !SupportsPair(b)) {
-        return py::none();
-    }
+bool Is910B() {
     const char* soc = aclrtGetSocName();
-    if (!soc || std::string(soc).rfind("Ascend910B", 0) != 0) {
-        return py::none();
-    }
-    NPUArray result(x.shape, ACL_FLOAT);
-    if (!SupportsPair(result)) {
-        return py::none();
-    }
-    // The default stream is synchronized before any of the four owners can be released.
-    const int rc = AsNumpyLaunchPair(x.device_address(), a.device_address(), b.device_address(),
-                                     result.device_address(), static_cast<uint32_t>(x.tensorSize), mode);
+    return soc && std::string(soc).rfind("Ascend910B", 0) == 0;
+}
+
+bool Broadcastable(const NPUArray& x, const NPUArray& v) {
+    if (v.shape == x.shape)
+        return true;
+    return x.shape.size() == 2 && v.shape.back() == x.shape.back() &&
+           (v.shape.size() == 1 || (v.shape.size() == 2 && v.shape[0] == 1));
+}
+
+py::object Finish(int rc, NPUArray&& result) {
     if (rc != 0) {
-        throw std::runtime_error("Ascend C fused pair failed: " + std::to_string(rc));
+        throw std::runtime_error("Ascend C fusion failed: " + std::to_string(rc));
     }
     return py::cast(std::move(result));
 }
+
+// Each instruction names an opcode and two already-initialized registers.
+// Validate the entire program here even when bypassing the Python graph planner.
+py::object RunProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
+                      const std::vector<uint16_t>& instructions, std::vector<float> scalars, uint32_t reduce) {
+    if (instructions.empty() || instructions.size() > 8 || scalars.size() > 3 || reduce > 2 ||
+        (reduce && x.shape.size() != 1) || !SupportsArray(x) || !SupportsArray(a) || !SupportsArray(b) ||
+        !Broadcastable(x, a) || !Broadcastable(x, b) || !Is910B()) {
+        return py::none();
+    }
+    uint64_t words[2] = {};
+    uint32_t mask = 0;
+    for (size_t i = 0; i < instructions.size(); ++i) {
+        const uint32_t ins = instructions[i];
+        if ((ins & 15u) > 8 || ins >= 4096)
+            return py::none();
+        for (unsigned shift : {4u, 8u}) {
+            const uint32_t reg = (ins >> shift) & 15u;
+            if (reg >= 6 + i || (reg >= 3 + scalars.size() && reg < 6))
+                return py::none();
+            mask |= 1u << reg;
+        }
+        words[i / 4] |= static_cast<uint64_t>(ins) << (16 * (i % 4));
+    }
+    scalars.resize(3);
+    const uint32_t repeat = (x.shape != a.shape ? 1u : 0u) | (x.shape != b.shape ? 2u : 0u);
+    const auto n = static_cast<uint32_t>(x.tensorSize);
+    const auto width = repeat ? static_cast<uint32_t>(x.shape.back()) : n;
+    NPUArray result(reduce ? std::vector<int64_t>{1} : x.shape, ACL_FLOAT);
+    if (!SupportsArray(result))
+        return py::none();
+    // The default stream synchronizes before device storage leaves this scope.
+    std::optional<NPUArray> parts;
+    if (reduce) {
+        parts.emplace(std::vector<int64_t>{32 * 8}, ACL_FLOAT);
+        if (!SupportsArray(*parts))
+            return py::none();
+    }
+    const int rc =
+        AsNumpyLaunchProgram(x.device_address(), a.device_address(), b.device_address(), result.device_address(),
+                             reduce ? parts->device_address() : nullptr, n, width, repeat, mask, instructions.size(),
+                             words[0], words[1], scalars[0], scalars[1], scalars[2], reduce);
+    return Finish(rc, std::move(result));
+}
+
+py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, uint32_t mode) {
+    if (mode > 1)
+        return py::none();
+    // r6 = x * a, r7 = r6 + b, or r6 = x - a, r7 = r6 / b.
+    return RunProgram(x, a, b, mode ? std::vector<uint16_t>{0x101, 0x263} : std::vector<uint16_t>{0x102, 0x260}, {}, 0);
+}
 } // namespace
 
-void bind_fusion(pybind11::module_& module) { module.def("_fused_pair", &FusedPair); }
+void bind_fusion(pybind11::module_& module) {
+    module.def("_fused_pair", &FusedPair);
+    module.def("_fusion_program", &RunProgram);
+    module.def("_fusion_supported", [](const NPUArray& x) { return SupportsArray(x) && Is910B(); });
+}
