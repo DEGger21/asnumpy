@@ -47,3 +47,13 @@ def test_outer_array_like():
     a = np.arange(12, dtype=np.float32).reshape(3, 4).T
     b = np.array([1.5, -1.5], dtype=np.float32)
     np.testing.assert_array_equal(ap.outer(a, b).to_numpy(), np.outer(a, b))
+
+
+@pytest.mark.parametrize(("n", "m"), [(0, 0), (0, 4), (5, 0)])
+def test_einsum_empty_vector_outer(n, m):
+    left = np.arange(n, dtype=np.float16)
+    right = np.arange(m, dtype=np.float32)
+    actual = ap.einsum("a,b->ab", ap.asarray(left), ap.asarray(right))
+    expected = np.einsum("a,b->ab", left, right)
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype

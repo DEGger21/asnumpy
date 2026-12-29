@@ -122,6 +122,10 @@ NPUArray Einsum(const char* subscripts, const std::vector<NPUArray>& operands) {
             fmt::format("einsum('abcd,abced->abce') requires a 4-D and a 5-D operand, got shapes {} and {}",
                         detail::FormatShape(operands[0].shape), detail::FormatShape(operands[1].shape)));
     }
+    // CANN rejects zero-length inputs. An empty outer product needs no kernel.
+    if (isOuter && (!operands[0].tensorSize || !operands[1].tensorSize)) {
+        return outer(operands[0], operands[1]);
+    }
     LOG_DEBUG("aclnnEinsum start: subscripts={}, x1_shape={}, x2_shape={}, aclDtype={}", subscripts,
               detail::FormatShape(operands[0].shape), detail::FormatShape(operands[1].shape),
               AclDtypeName(operands[0].aclDtype));
