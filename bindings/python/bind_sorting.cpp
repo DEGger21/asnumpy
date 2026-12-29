@@ -24,5 +24,8 @@ using namespace asnumpy;
 void bind_sorting(pybind11::module_& random) {
     random.doc() = "sorting module of asnumpy";
 
+    random.def("argmin", &ArgMin, py::arg("a"), py::arg("axis"), py::arg("keepdims"));
+    random.def("argmax", &ArgMax, py::arg("a"), py::arg("axis"), py::arg("keepdims"));
+    random.def("argsort", &ArgSort, py::arg("a"), py::arg("axis"), py::arg("stable"));
     random.def("sort", &Sort, py::arg("a"), py::arg("axis"), py::arg("stable"));
 }

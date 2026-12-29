@@ -14,12 +14,17 @@
 # limitations under the License.
 # *****************************************************************************
 
+import operator
+
+import numpy as np
+
 from ._core.logic import (
     all as _all,
 )
 from ._core.logic import (
     any as _any,
 )
+from ._core.logic import count_nonzero as _count_nonzero
 from ._core.logic import (
     equal as _equal,
 )
@@ -35,6 +40,7 @@ from ._core.logic import (
 from ._core.logic import (
     isinf as _isinf,
 )
+from ._core.logic import isnan as _isnan
 from ._core.logic import (
     isneginf as _isneginf,
 )
@@ -59,9 +65,12 @@ from ._core.logic import (
 from ._core.logic import (
     logical_xor as _logical_xor,
 )
+from ._core.logic import nonzero as _nonzero
 from ._core.logic import (
     not_equal as _not_equal,
 )
+from ._core.logic import where as _where
+from ._core.logic import where_indices as _where_indices
 from ._types import ArrayLike, AxisLike, DTypeLike
 from ._ufunc import create_ufunc as _create_ufunc
 from .utils import _convert_dtype, _ensure_ndarray, ndarray
@@ -74,6 +83,22 @@ def _normalize_axis_arg(axis: AxisLike) -> list[int] | None:
     if isinstance(axis, int):
         return [axis]
     return list(axis)
+
+
+def nonzero(a: ArrayLike) -> tuple[ndarray, ...]:
+    """Return one device index array per dimension in row-major order."""
+    x = _ensure_ndarray(a)
+    if x.ndim == 0:
+        raise ValueError("Calling nonzero on 0d arrays is not allowed")
+    if 0 in x.shape:
+        # Avoid broadcasting a complex scalar into an empty dimension.
+        mask = ndarray(x.shape, np.dtype(bool))
+    elif x.dtype.kind == "c":
+        # Casting to bool can discard a nonzero imaginary component.
+        mask = not_equal(x, ndarray.from_numpy(np.array(0, dtype=x.dtype)))
+    else:
+        mask = x.astype(np.bool_, copy=False)
+    return tuple(ndarray(coord) for coord in _nonzero(mask))
 
 
 def all(x: ArrayLike, axis: AxisLike = None, keepdims: bool = False) -> ndarray:
@@ -92,6 +117,43 @@ def any(x: ArrayLike, axis: AxisLike = None, keepdims: bool = False) -> ndarray:
     return ndarray(_any(x, axes, keepdims))
 
 
+def count_nonzero(
+    a: ArrayLike, axis: int | tuple[int, ...] | None = None, *, keepdims: bool = False
+) -> ndarray | int | np.intp:
+    """Count truthy elements over all axes or a specified set of axes.
+
+    Arrays stay on the device. Only a final scalar count is read back.
+    """
+    x = _ensure_ndarray(a)
+    if axis is None:
+        axes = tuple(range(x.ndim))
+    elif isinstance(axis, tuple):
+        axes = tuple(operator.index(i) for i in axis)
+    else:
+        dim = operator.index(axis)
+        axes = () if x.ndim == 0 and dim in (0, -1) else (dim,)
+    for dim in axes:
+        if not -x.ndim <= dim < x.ndim:
+            raise np.exceptions.AxisError(dim, ndim=x.ndim)
+
+    if 0 in x.shape:
+        # Avoid broadcasting a complex scalar into an empty dimension.
+        mask = ndarray(x.shape, np.dtype(bool))
+    elif x.dtype.kind == "c":
+        # A cast to bool can discard a nonzero imaginary component.
+        mask = not_equal(x, ndarray.from_numpy(np.array(0, dtype=x.dtype)))
+    else:
+        mask = x.astype(np.bool_, copy=False)
+    if axes:
+        result = ndarray(_count_nonzero(mask, axes, keepdims))
+    else:
+        result = mask.astype(np.intp)
+    if result.ndim:
+        return result
+    scalar = result.to_numpy()[()]
+    return int(scalar) if axis is None and not keepdims else np.intp(scalar)
+
+
 # ---------- Unary is-checks ----------
 
 
@@ -107,6 +169,17 @@ isfinite = _create_ufunc(
     (("f->?", _isfinite, False), ("e->?", _isfinite, False), ("d->?", _isfinite, False)),
     fallback=lambda x, dtype=None: _is_check_fallback("isfinite", _isfinite, x, dtype),
     doc="Test element-wise for finiteness (not infinity and not Not a Number).",
+)
+
+
+def _isnan_loop(x: ArrayLike, dtype=None) -> ndarray:
+    return ndarray(_isnan(_ensure_ndarray(x)))
+
+
+isnan = _create_ufunc(
+    "isnan",
+    tuple((f"{code}->?", _isnan_loop) for code in "?bBhHiIlLefdFD"),
+    doc="Test for NaN element-wise, including either component of complex values.",
 )
 
 
@@ -170,3 +243,41 @@ equal = _create_ufunc(
 
 def not_equal(x1: ArrayLike, x2: ArrayLike, dtype: DTypeLike = None) -> ndarray:
     return ndarray(_not_equal(x1, x2, _convert_dtype(dtype)))
+
+
+_MISSING = object()
+
+
+def where(condition: ArrayLike, x=_MISSING, y=_MISSING, /) -> ndarray | tuple[ndarray, ...]:
+    """Select broadcast values, or return a tuple of device index arrays.
+
+    With only a condition, coordinates follow C order. With three inputs,
+    the output dtype follows NumPy promotion, including Python scalars.
+    """
+    if (x is _MISSING) != (y is _MISSING):
+        raise ValueError("either both or neither of x and y should be given")
+    if x is None or y is None:
+        raise TypeError("where does not support object arrays")
+    mask = _ensure_ndarray(condition)
+    if mask.dtype.kind == "c":
+        # Casting a complex tensor to bool on the device discards its imaginary part.
+        mask = not_equal(mask, ndarray.from_numpy(np.array(0, dtype=mask.dtype)))
+    else:
+        mask = mask.astype(np.bool_, copy=False)
+    if x is _MISSING:
+        coords = ndarray(_where_indices(mask))
+        return tuple(coords[i] for i in range(mask.ndim))
+
+    def promotion_operand(value):
+        if isinstance(value, ndarray):
+            return value.dtype
+        return value if np.isscalar(value) else np.asarray(value).dtype
+
+    dtype = np.result_type(promotion_operand(x), promotion_operand(y))
+
+    def as_value(value):
+        if isinstance(value, ndarray):
+            return value.astype(dtype, copy=False)
+        return ndarray.from_numpy(np.asarray(value, dtype=dtype))
+
+    return ndarray(_where(mask, as_value(x), as_value(y)))

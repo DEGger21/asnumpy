@@ -26,6 +26,9 @@ from .._core import (
     matmul as _matmul,
 )
 from .._core import (
+    outer as _outer,
+)
+from .._core import (
     vdot as _vdot,
 )
 from .._types import ArrayLike
@@ -45,7 +48,10 @@ def _to_asnumpy_array(value) -> ndarray:
 
 
 def _requires_fp64_fallback(*arrays: ArrayLike) -> bool:
-    return any(np.asarray(_as_host_array(arr)).dtype == np.float64 for arr in arrays)
+    # Inspect metadata only. Materialize device data only in the FP64 branch.
+    return any(
+        (a.dtype if isinstance(a, ndarray) else np.asarray(a).dtype) == np.float64 for a in arrays
+    )
 
 
 def dot(a: ArrayLike, b: ArrayLike) -> ndarray:
@@ -61,9 +67,8 @@ def inner(a: ArrayLike, b: ArrayLike) -> ndarray:
 
 
 def outer(a: ArrayLike, b: ArrayLike) -> ndarray:
-    na = _as_host_array(a)
-    nb = _as_host_array(b)
-    return ndarray.from_numpy(np.asarray(np.outer(na, nb)))
+    """Return all pairwise products of the C-order flattened inputs."""
+    return ndarray(_outer(_ensure_ndarray(a), _ensure_ndarray(b)))
 
 
 def vdot(a: ArrayLike, b: ArrayLike) -> ndarray:

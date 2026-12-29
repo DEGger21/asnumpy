@@ -14,12 +14,18 @@
 # limitations under the License.
 # *****************************************************************************
 
+import math
+import operator
+from collections.abc import Sequence
+
 import numpy as np
 from loguru import logger
 
+from ._core.array import arange as _arange
 from ._core.array import (
     concatenate as _concatenate,
 )
+from ._core.array import diag as _diag
 from ._core.array import (
     empty as _empty,
 )
@@ -51,6 +57,9 @@ from ._core.array import (
     ones_like as _ones_like,
 )
 from ._core.array import (
+    roll as _roll,
+)
+from ._core.array import (
     squeeze as _squeeze,
 )
 from ._core.array import (
@@ -63,7 +72,7 @@ from ._core.array import (
     zeros_like as _zeros_like,
 )
 from ._types import ArrayLike, DTypeLike, ScalarLike, ShapeLike
-from .utils import _convert_dtype, _normalize_shape, ndarray
+from .utils import _convert_dtype, _ensure_ndarray, _normalize_shape, ndarray
 
 
 def _transfer_to_device(a: ArrayLike, dtype: DTypeLike, copy: bool) -> ndarray:
@@ -144,6 +153,19 @@ def empty_like(prototype: ArrayLike, dtype: DTypeLike = None) -> ndarray:
     return ndarray(_empty_like(prototype, _convert_dtype(dtype)))
 
 
+def diag(v: ArrayLike, k: int = 0) -> ndarray:
+    """Construct a matrix from a vector or copy a matrix diagonal.
+
+    Positive offsets select diagonals above the main diagonal and negative
+    offsets select diagonals below it. The result is a new device array.
+    """
+    x = _ensure_ndarray(v)
+    k = operator.index(k)
+    if x.ndim == 1 and abs(k) > 2**63 - 1 - x.shape[0]:
+        raise OverflowError("diag: output dimension overflow")
+    return ndarray(_diag(x, k))
+
+
 @logger.catch(reraise=True)
 def eye(n: int, dtype: DTypeLike = None) -> ndarray:
     logger.debug(f"Creating eye array n={n}, dtype={dtype}")
@@ -166,6 +188,59 @@ def ones_like(other: ArrayLike, dtype: DTypeLike = None) -> ndarray:
 def identity(n: int, dtype: DTypeLike = None) -> ndarray:
     logger.debug(f"Creating identity array n={n}, dtype={dtype}")
     return ndarray(_identity(n, _convert_dtype(dtype)))
+
+
+def arange(start, stop=None, step=1, dtype: DTypeLike = None) -> ndarray:
+    """Return evenly spaced values in the half-open interval [start, stop).
+
+    The range length is computed from the original real scalars, before
+    casting the start and effective step to the requested dtype.
+    """
+    if stop is None:
+        start, stop = 0, start
+    values = (start, stop, step)
+    if not all(np.isscalar(x) and np.asarray(x).dtype.kind in "biuf" for x in values):
+        raise TypeError("arange requires real scalar arguments")
+    if step == 0:
+        raise ZeroDivisionError("arange: step must not be zero")
+    target = np.dtype(dtype) if dtype is not None else np.result_type(np.intp, *values)
+    if target.kind not in "iuf":
+        raise TypeError("arange requires an integer or floating-point dtype")
+    if all(isinstance(x, (int, np.integer)) for x in values):
+        start, stop, step = map(operator.index, values)
+        count = len(range(start, stop, step))
+    else:
+        # Preserve the input scalar precision when computing the length.
+        width = (stop - start) / step
+        if not math.isfinite(width):
+            raise ValueError("arange: cannot compute length")
+        count = max(0, math.ceil(width))
+        if width == 0 and start != stop and (stop > start) == (step > 0):
+            count = 1  # Positive quotient underflowed to zero.
+
+    # Generate exact indices first. Passing rounded floating-point endpoints
+    # to the kernel can change the length and lose the final element.
+    if count == 0:
+        return ndarray((0,), target)
+    # NumPy rounds the first two values to the output dtype. It computes
+    # later half-precision values in float32, including indices above 65504.
+    work = np.dtype(np.float32) if target == np.float16 else target
+    first = work.type(target.type(start))
+    second = work.type(target.type(start + step)) if count > 1 else first
+    delta = second - first if count > 1 else 1
+    if not np.isfinite(first) or not np.isfinite(delta):
+        # Multiplying a non-finite step by index zero would lose the origin.
+        prefix = asarray([first] if count == 1 else [first, second], dtype=target)
+        if count <= 2:
+            return prefix
+        tail = full((count - 2,), float(first + delta), dtype=np.float32)
+        return concatenate((prefix, tail.astype(target, copy=False)))
+    result = ndarray(_arange(count)).astype(work, copy=False)
+    if delta != 1:
+        result = result * ndarray.from_numpy(np.asarray(delta, dtype=work))
+    if first != 0:
+        result = result + ndarray.from_numpy(np.asarray(first, dtype=work))
+    return result.astype(target, copy=False)
 
 
 @logger.catch(reraise=True)
@@ -255,3 +330,27 @@ def expand_dims(a: ndarray, axis: int) -> ndarray:
     """Insert a new axis of length one at `axis`."""
     logger.debug(f"Expanding dims axis={axis}")
     return ndarray(_expand_dims(a, axis))
+
+
+def roll(
+    a: ArrayLike, shift: int | Sequence[int], axis: int | Sequence[int] | None = None
+) -> ndarray:
+    """Roll along one or more axes, flattening in C order if axis is omitted.
+
+    Repeated axes accumulate their shifts. Only the small shift and axis
+    arguments are broadcast on the host.
+    """
+    x = asarray(a)
+    source = x.ravel() if axis is None else x
+    pairs = np.broadcast(shift, 0 if axis is None else axis)
+    if pairs.ndim > 1:
+        raise ValueError("shift and axis must be scalars or one-dimensional sequences")
+    offsets: dict[int, int] = {}
+    for delta, dim in pairs:
+        dim = operator.index(dim)
+        if not -source.ndim <= dim < source.ndim:
+            raise np.exceptions.AxisError(dim, ndim=source.ndim)
+        dim %= source.ndim
+        offsets[dim] = (offsets.get(dim, 0) + operator.index(delta)) % (source.shape[dim] or 1)
+    moved = ndarray(_roll(source, list(offsets.values()), list(offsets)))
+    return moved.reshape(x.shape) if axis is None else moved

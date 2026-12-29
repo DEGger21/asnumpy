@@ -25,6 +25,10 @@ using namespace asnumpy;
 void bind_logic(py::module_& logic) {
     logic.doc() = "logic module of asnumpy";
 
+    logic.def("where", &Where, py::arg("condition"), py::arg("x"), py::arg("y"));
+    logic.def("where_indices", &WhereIndices, py::arg("condition"));
+    logic.def("nonzero", &Nonzero, py::arg("mask"));
+
     // Reduction-like operations
     logic.def("all", py::overload_cast<const NPUArray&>(&All), py::arg("x"));
     logic.def("all", py::overload_cast<const NPUArray&, const std::vector<int64_t>&, bool>(&All), py::arg("x"),
@@ -33,9 +37,12 @@ void bind_logic(py::module_& logic) {
     logic.def("any", py::overload_cast<const NPUArray&, const std::vector<int64_t>&, bool>(&Any), py::arg("x"),
               py::arg("axis"), py::arg("keepdims") = false);
 
+    logic.def("count_nonzero", &CountNonzero, py::arg("mask"), py::arg("axes"), py::arg("keepdims"));
+
     // Finite / infinite checks
     logic.def("isfinite", &IsFinite, py::arg("x"));
     logic.def("isinf", &IsInf, py::arg("x"));
+    logic.def("isnan", &IsNan, py::arg("x"));
     logic.def("isneginf", &IsNegInf, py::arg("x"));
     logic.def("isposinf", &IsPosInf, py::arg("x"));
 

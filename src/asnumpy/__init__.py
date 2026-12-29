@@ -47,10 +47,12 @@ if TYPE_CHECKING:
         ShapeLike,
     )
     from .array import (
+        arange,
         array,
         asarray,
         asnumpy,
         concatenate,
+        diag,
         empty,
         empty_like,
         expand_dims,
@@ -63,6 +65,7 @@ if TYPE_CHECKING:
         linspace,
         ones,
         ones_like,
+        roll,
         squeeze,
         stack,
         vstack,
@@ -74,11 +77,13 @@ if TYPE_CHECKING:
     from .logic import (
         all,
         any,
+        count_nonzero,
         equal,
         greater,
         greater_equal,
         isfinite,
         isinf,
+        isnan,
         isneginf,
         isposinf,
         less,
@@ -87,7 +92,9 @@ if TYPE_CHECKING:
         logical_not,
         logical_or,
         logical_xor,
+        nonzero,
         not_equal,
+        where,
     )
     from .math import (
         absolute,
@@ -112,6 +119,7 @@ if TYPE_CHECKING:
         cumsum,
         deg2rad,
         degrees,
+        diff,
         divide,
         divmod,
         exp,
@@ -178,8 +186,8 @@ if TYPE_CHECKING:
         trunc,
     )
     from .nn import softmax
-    from .sorting import sort
-    from .statistics import mean
+    from .sorting import argmax, argmin, argsort, sort
+    from .statistics import mean, std
     from .utils import broadcast_shape, ndarray
 
 
@@ -227,10 +235,13 @@ _NUMPY_DTYPE_NAMES = {
 
 _LAZY_MAPPING = {
     # .array
+    "arange": ".array",
+    "roll": ".array",
     "array": ".array",
     "asarray": ".array",
     "asnumpy": ".array",
     "concatenate": ".array",
+    "diag": ".array",
     "empty": ".array",
     "empty_like": ".array",
     "expand_dims": ".array",
@@ -260,11 +271,13 @@ _LAZY_MAPPING = {
     # .logic
     "all": ".logic",
     "any": ".logic",
+    "count_nonzero": ".logic",
     "equal": ".logic",
     "greater": ".logic",
     "greater_equal": ".logic",
     "isfinite": ".logic",
     "isinf": ".logic",
+    "isnan": ".logic",
     "isneginf": ".logic",
     "isposinf": ".logic",
     "less": ".logic",
@@ -273,6 +286,8 @@ _LAZY_MAPPING = {
     "logical_not": ".logic",
     "logical_or": ".logic",
     "logical_xor": ".logic",
+    "where": ".logic",
+    "nonzero": ".logic",
     "not_equal": ".logic",
     # .math
     "absolute": ".math",
@@ -297,6 +312,7 @@ _LAZY_MAPPING = {
     "cumsum": ".math",
     "deg2rad": ".math",
     "degrees": ".math",
+    "diff": ".math",
     "divide": ".math",
     "divmod": ".math",
     "exp": ".math",
@@ -364,8 +380,12 @@ _LAZY_MAPPING = {
     # .random
     "random": ".random",
     # .sorting
+    "argmin": ".sorting",
+    "argmax": ".sorting",
+    "argsort": ".sorting",
     "sort": ".sorting",
     # .statistics
+    "std": ".statistics",
     "mean": ".statistics",
     # .nn
     "softmax": ".nn",

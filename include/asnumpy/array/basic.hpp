@@ -33,6 +33,9 @@ NPUArray Empty(const std::vector<int64_t>& shape, py::dtype dtype);
 
 NPUArray EmptyLike(const NPUArray& prototype, py::dtype dtype = py::none());
 
+/** Construct or extract a diagonal at signed offset k. */
+NPUArray Diag(const NPUArray& v, int64_t k);
+
 NPUArray Eye(int64_t n, py::dtype dtype);
 
 NPUArray Ones(const std::vector<int64_t>& shape, py::dtype dtype);
@@ -42,5 +45,8 @@ NPUArray Identity(int64_t n, py::dtype dtype);
 NPUArray ones_like(const NPUArray& other, py::dtype dtype);
 
 NPUArray Linspace(const py::object& start, const py::object& end, const py::object& steps, const py::object& dtype);
+
+/** Construct the integer index sequence [0, count) used by arange. */
+NPUArray Arange(int64_t count);
 
 } // namespace asnumpy

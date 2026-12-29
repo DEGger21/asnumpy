@@ -22,6 +22,9 @@
 
 namespace asnumpy {
 
+/** Return one int64 coordinate vector per input dimension. */
+std::vector<NPUArray> Nonzero(const NPUArray& mask);
+
 /**
  * @brief Reduce array by logical AND operation over all elements.
  *
@@ -66,8 +69,12 @@ NPUArray Any(const NPUArray& x);
  */
 NPUArray Any(const NPUArray& x, const std::vector<int64_t>& dim, bool keepdims);
 
+/** Sum a boolean mask over the requested axes with int64 accumulation. */
+NPUArray CountNonzero(const NPUArray& mask, const std::vector<int64_t>& axes, bool keepdims);
+
 NPUArray IsFinite(const NPUArray& x);
 NPUArray IsInf(const NPUArray& x);
+NPUArray IsNan(const NPUArray& x);
 NPUArray IsNegInf(const NPUArray& x);
 NPUArray IsPosInf(const NPUArray& x);
 NPUArray LogicalAnd(const NPUArray& x, const NPUArray& y);
@@ -242,5 +249,11 @@ NPUArray not_equal(const NPUArray& x1, const NPUArray& x2, std::optional<py::dty
  * @throws std::runtime_error If ACL operation fails or scalar type is invalid.
  */
 NPUArray not_equal(const NPUArray& x1, const py::object& scalar, std::optional<py::dtype> dtype = std::nullopt);
+
+/** Select from two equal-dtype inputs under a broadcast boolean mask. */
+NPUArray Where(const NPUArray& condition, const NPUArray& x, const NPUArray& y);
+
+/** Return a (rank, count) matrix of coordinates for the one-argument form. */
+NPUArray WhereIndices(const NPUArray& condition);
 
 } // namespace asnumpy

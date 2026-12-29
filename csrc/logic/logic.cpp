@@ -20,10 +20,12 @@
 #include <asnumpy/utils/shape_check.hpp>
 #include <asnumpy/utils/status_handler.hpp>
 #include <fmt/core.h>
+#include <memory>
 #include <stdexcept>
 
 #include <aclnnop/aclnn_all.h>
 #include <aclnnop/aclnn_any.h>
+#include <aclnnop/aclnn_copy.h>
 #include <aclnnop/aclnn_eq_scalar.h>
 #include <aclnnop/aclnn_eq_tensor.h>
 #include <aclnnop/aclnn_ge_scalar.h>
@@ -44,6 +46,10 @@
 #include <aclnnop/aclnn_lt_tensor.h>
 #include <aclnnop/aclnn_ne_scalar.h>
 #include <aclnnop/aclnn_ne_tensor.h>
+#include <aclnnop/aclnn_nonzero.h>
+#include <aclnnop/aclnn_s_where.h>
+#include <memory>
+#include <aclnnop/aclnn_reduce_sum.h>
 
 namespace asnumpy {
 
@@ -70,6 +76,61 @@ static aclScalar* CreateScalarForComparison(const NPUArray& x1, const py::object
     }
 
     return CreateScalar(scalar, scalar_dtype);
+}
+
+std::vector<NPUArray> Nonzero(const NPUArray& mask) {
+    const auto rank = static_cast<int64_t>(mask.shape.size());
+    if (mask.aclDtype != ACL_BOOL || rank == 0) {
+        throw std::invalid_argument("nonzero: expected a boolean mask with at least one dimension");
+    }
+    const auto capacity = static_cast<int64_t>(mask.tensorSize);
+    NPUArray indices({capacity, rank}, ACL_INT64);
+    int64_t count = 0;
+    if (capacity) {
+        uint64_t bytes = 0;
+        aclOpExecutor* executor = nullptr;
+        ACLNN_CHECK(aclnnNonzeroGetWorkspaceSize(mask.tensorPtr, indices.tensorPtr, &bytes, &executor),
+                    "aclnnNonzeroGetWorkspaceSize");
+        AclWorkspace workspace(bytes);
+        ACLNN_CHECK(aclnnNonzero(workspace.get(), bytes, executor, nullptr), "aclnnNonzero");
+        ACL_RT_CHECK(aclrtSynchronizeDevice(), "aclnnNonzero: aclrtSynchronizeDevice");
+
+        // Only the prefix described by the dynamic shape contains coordinates.
+        int64_t* dims = nullptr;
+        uint64_t ndim = 0;
+        auto status = aclGetViewShape(indices.tensorPtr, &dims, &ndim);
+        std::unique_ptr<int64_t[]> shape(dims);
+        ACLNN_CHECK(status, "aclGetViewShape");
+        if (!shape || ndim != 2 || shape[0] < 0 || shape[0] > capacity || shape[1] != rank) {
+            throw std::runtime_error("nonzero: invalid coordinate shape from aclnnNonzero");
+        }
+        count = shape[0];
+    }
+
+    std::vector<NPUArray> result;
+    result.reserve(rank);
+    for (int64_t i = 0; i < rank; ++i) {
+        result.emplace_back(std::vector<int64_t>{count}, ACL_INT64);
+        if (!count) {
+            continue;
+        }
+        // Read a column of the packed coordinate matrix without a host transfer.
+        std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> column(
+            aclCreateTensor(&count, 1, ACL_INT64, &rank, i, ACL_FORMAT_ND, indices.shape.data(), 2,
+                            indices.device_address()),
+            aclDestroyTensor);
+        if (!column) {
+            throw std::runtime_error("nonzero: failed to create column view");
+        }
+        uint64_t bytes = 0;
+        aclOpExecutor* executor = nullptr;
+        ACLNN_CHECK(aclnnInplaceCopyGetWorkspaceSize(result.back().tensorPtr, column.get(), &bytes, &executor),
+                    "aclnnInplaceCopyGetWorkspaceSize");
+        AclWorkspace workspace(bytes);
+        ACLNN_CHECK(aclnnInplaceCopy(workspace.get(), bytes, executor, nullptr), "aclnnInplaceCopy");
+        ACL_RT_CHECK(aclrtSynchronizeDevice(), "nonzero: aclrtSynchronizeDevice");
+    }
+    return result;
 }
 
 /// Reduce array by logical AND operation over all elements.
@@ -228,6 +289,43 @@ NPUArray Any(const NPUArray& x, const std::vector<int64_t>& dim, bool keepdims) 
     return result;
 }
 
+NPUArray CountNonzero(const NPUArray& mask, const std::vector<int64_t>& axes, bool keepdims) {
+    if (mask.aclDtype != ACL_BOOL || axes.empty()) {
+        throw std::invalid_argument("count_nonzero: expected a boolean mask and at least one axis");
+    }
+    auto dims = detail::NormalizeAxes(axes, mask.shape.size(), "count_nonzero");
+    auto shape = mask.shape;
+    for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+        if (keepdims) {
+            shape[*it] = 1;
+        } else {
+            shape.erase(shape.begin() + *it);
+        }
+    }
+    NPUArray result(shape, ACL_INT64);
+    if (mask.tensorSize == 0) {
+        if (result.tensorSize) {
+            const auto bytes = result.tensorSize * sizeof(int64_t);
+            ACL_RT_CHECK(aclrtMemset(result.device_address(), bytes, 0, bytes), "count_nonzero: clear counts");
+        }
+        return result;
+    }
+    std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> desc(aclCreateIntArray(dims.data(), dims.size()),
+                                                                     aclDestroyIntArray);
+    if (!desc) {
+        throw std::runtime_error("count_nonzero: failed to create reduction axes");
+    }
+    uint64_t bytes = 0;
+    aclOpExecutor* executor = nullptr;
+    ACLNN_CHECK(aclnnReduceSumGetWorkspaceSize(mask.tensorPtr, desc.get(), keepdims, ACL_INT64, result.tensorPtr,
+                                               &bytes, &executor),
+                "aclnnReduceSumGetWorkspaceSize");
+    AclWorkspace workspace(bytes);
+    ACLNN_CHECK(aclnnReduceSum(workspace.get(), bytes, executor, nullptr), "aclnnReduceSum");
+    ACL_RT_CHECK(aclrtSynchronizeDevice(), "count_nonzero: aclrtSynchronizeDevice");
+    return result;
+}
+
 /// Check element-wise finiteness of the input array.
 NPUArray IsFinite(const NPUArray& x) {
     // output boolean array with same shape as input
@@ -255,6 +353,22 @@ NPUArray IsInf(const NPUArray& x) {
             return aclnnIsInf(workspace, workspaceSize, executor, nullptr);
         },
         "IsInf", "aclnnIsInf");
+}
+
+/// A NaN in either component makes a complex value unequal to itself.
+NPUArray IsNan(const NPUArray& x) {
+    if (!x.tensorSize) {
+        return NPUArray(x.shape, ACL_BOOL);
+    }
+    if (x.aclDtype == ACL_FLOAT16 || x.aclDtype == ACL_FLOAT || x.aclDtype == ACL_DOUBLE ||
+        x.aclDtype == ACL_COMPLEX64 || x.aclDtype == ACL_COMPLEX128) {
+        return not_equal(x, x);
+    }
+    // Integers and booleans cannot represent a NaN.
+    NPUArray out(x.shape, ACL_BOOL);
+    const auto bytes = out.tensorSize * NPUArray::GetDataTypeSize(ACL_BOOL);
+    ACL_RT_CHECK(aclrtMemset(out.device_address(), bytes, 0, bytes), "isnan: clear output");
+    return out;
 }
 
 /// Test element-wise for negative infinity (-inf).
@@ -567,6 +681,79 @@ NPUArray not_equal(const NPUArray& x1, const py::object& scalar, std::optional<p
     aclDestroyScalar(acl_scalar);
     LOG_INFO("aclnnNeScalar completed");
     return out;
+}
+
+NPUArray Where(const NPUArray& condition, const NPUArray& x, const NPUArray& y) {
+    if (condition.aclDtype != ACL_BOOL || x.aclDtype != y.aclDtype) {
+        throw std::invalid_argument("where requires a boolean mask and a common value dtype");
+    }
+    const auto rank = std::max({condition.shape.size(), x.shape.size(), y.shape.size()});
+    std::vector<int64_t> shape(rank, 1);
+    for (const auto* operand : {&condition, &x, &y}) {
+        for (size_t i = 0; i < operand->shape.size(); ++i) {
+            auto& dim = shape[rank - operand->shape.size() + i];
+            const auto size = operand->shape[i];
+            if (size != 1) {
+                if (dim != 1 && dim != size) {
+                    throw std::invalid_argument("where operands could not be broadcast together");
+                }
+                dim = size;
+            }
+        }
+    }
+    NPUArray result(shape, x.aclDtype);
+    if (result.tensorSize == 0) {
+        return result;
+    }
+    uint64_t bytes = 0;
+    aclOpExecutor* executor = nullptr;
+    ACLNN_CHECK(
+        aclnnSWhereGetWorkspaceSize(condition.tensorPtr, x.tensorPtr, y.tensorPtr, result.tensorPtr, &bytes, &executor),
+        "aclnnSWhereGetWorkspaceSize");
+    AclWorkspace workspace(bytes);
+    ACLNN_CHECK(aclnnSWhere(workspace.get(), bytes, executor, nullptr), "aclnnSWhere");
+    ACL_RT_CHECK(aclrtSynchronizeDevice(), "aclnnSWhere: aclrtSynchronizeDevice");
+    return result;
+}
+
+NPUArray WhereIndices(const NPUArray& condition) {
+    const auto rank = static_cast<int64_t>(condition.shape.size());
+    if (rank == 0) {
+        throw std::invalid_argument("where requires at least one dimension for coordinate lookup");
+    }
+    if (condition.tensorSize == 0) {
+        return NPUArray({rank, 0}, ACL_INT64);
+    }
+
+    // Nonzero fills a variable-length prefix. Query its actual length after
+    // synchronization and never expose the unused capacity to the caller.
+    const auto capacity = static_cast<int64_t>(condition.tensorSize);
+    NPUArray indices({capacity, rank}, ACL_INT64);
+    uint64_t bytes = 0;
+    aclOpExecutor* executor = nullptr;
+    ACLNN_CHECK(aclnnNonzeroGetWorkspaceSize(condition.tensorPtr, indices.tensorPtr, &bytes, &executor),
+                "aclnnNonzeroGetWorkspaceSize");
+    AclWorkspace workspace(bytes);
+    ACLNN_CHECK(aclnnNonzero(workspace.get(), bytes, executor, nullptr), "aclnnNonzero");
+    ACL_RT_CHECK(aclrtSynchronizeDevice(), "aclnnNonzero: aclrtSynchronizeDevice");
+
+    int64_t* dims = nullptr;
+    uint64_t ndim = 0;
+    auto status = aclGetViewShape(indices.tensorPtr, &dims, &ndim);
+    std::unique_ptr<int64_t[]> shape(dims);
+    ACLNN_CHECK(status, "aclGetViewShape");
+    if (!shape || ndim != 2 || shape[0] < 0 || shape[0] > capacity || shape[1] != rank) {
+        throw std::runtime_error("where: invalid coordinate shape from aclnnNonzero");
+    }
+    NPUArray compact({shape[0], rank}, ACL_INT64);
+    if (shape[0] == 0) {
+        return compact.Reshape({rank, 0});
+    }
+    const auto size = compact.tensorSize * sizeof(int64_t);
+    ACL_RT_CHECK(
+        aclrtMemcpy(compact.device_address(), size, indices.device_address(), size, ACL_MEMCPY_DEVICE_TO_DEVICE),
+        "where: copy nonzero coordinates");
+    return compact.Transpose({1, 0});
 }
 
 } // namespace asnumpy

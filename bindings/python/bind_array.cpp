@@ -31,13 +31,16 @@ void bind_array(pybind11::module_& array) {
     array.def("full_like", &Full_like, py::arg("other"), py::arg("value"), py::arg("dtype"));
     array.def("empty", &Empty, py::arg("shape"), py::arg("dtype"));
     array.def("empty_like", &EmptyLike, py::arg("prototype"), py::arg("dtype") = py::none());
+    array.def("diag", &Diag, py::arg("v"), py::arg("k") = 0);
     array.def("eye", &Eye, py::arg("n"), py::arg("dtype"));
     array.def("ones", &Ones, py::arg("shape"), py::arg("dtype"));
     array.def("ones_like", &ones_like, py::arg("other"), py::arg("dtype"));
     array.def("identity", &Identity, py::arg("n"), py::arg("dtype"));
+    array.def("arange", &Arange, py::arg("count"));
     array.def("linspace", &Linspace, py::arg("start"), py::arg("end"), py::arg("steps") = 50,
               py::arg("dtype") = py::none());
     array.def("concatenate", &Concatenate, py::arg("arrays"), py::arg("axis") = 0);
+    array.def("roll", &Roll, py::arg("a"), py::arg("shifts"), py::arg("axes"));
     array.def("stack", &Stack, py::arg("arrays"), py::arg("axis") = 0);
     array.def("squeeze", &Squeeze, py::arg("array"), py::arg("axes") = std::vector<int64_t>{});
     array.def("expand_dims", &ExpandDims, py::arg("array"), py::arg("axis"));
