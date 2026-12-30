@@ -186,7 +186,66 @@ REVIEWED = {
         "96e2b4c555a6ceb4c8002ee4ec4496fd590ffb28091e19a25b33a690d183ce75",
         "f35cc82a509c94dea624fa910f5da43753a8641a8836778140d7356dba390bae",
     ),
+    # Euclidean distance, L2 and max reductions guard against false matches.
+    "R0125": (
+        "54e6da0419db39130dce88635a227e9dc32099f275a27838de54ffc76bcb9107",
+        "cb1fbce859af800a9c5bd18a4e6d5f727fbe482cbfcdec9f74af4422fd655aa4",
+    ),
+    "R0126": (
+        "de8b2f8fb6f7f1ab7b821d25b4fcb3899158bba4ff5f8ec59822a6f3e88c15fa",
+        "443dbcb7d0d3f0ab7e0a470971dc2db550b6159d5e018b5b2bb08508fd251672",
+    ),
+    "R0499": (
+        "361abe7a9c7505f874541376425df7312f66f11b11ad29de4dd87be8240bc0aa",
+        "f78cbe652c78377cf581e11d50dcba522f2437f481d5f83b39729bc7c9de02da",
+    ),
+    "R0478": (
+        "ba44ad8c9f142430fdd21daa4c9381efdf0f5e4bf063e7835bc5f862abdee910",
+        "a82b0887de61d45f7c6d2715bf8daf35662aff05366679b4548400ef9e7fb3c1",
+    ),
+    "R0479": (
+        "5d4227e9f27df088c62e6c7e7f8a8890401ae0feb9308e59427ecfe79b64f1a2",
+        "0691222c8205c409a59b7d1f3acd49226136c6e8607cbcc95ed971c4e5794e6f",
+    ),
+    "R0482": (
+        "e5adb5bd5a936787d18208f99f41865d1f289f0b92d3cbf4370083375a8ea742",
+        "425cebd4707f370dd35ab706b19dcd43f99c1976d33dbc9a80a55197f2f8f425",
+    ),
+    "R0483": (
+        "ef551f0ec47847fbf62cbd6fe9d14e38ca0b23bdade5e87077637b48ca923ca0",
+        "8f28aabc50c1c1080139158ecb9e8320a3904811bf9ec8783be5fae360afbfc8",
+    ),
+    "R0435": (
+        "5fec770e1dfedc43233c69a24b406dec99378640f9198c4edd2a5e293d97b433",
+        "be155f05a1f53c9f878778ae85ab195463b6cc489b0096a81a1d36b7552619fb",
+    ),
 }
+DISTANCE_MATRICES = ("R0126", "R0479", "R0483")
+DISTANCE_VECTORS = ("R0125", "R0499", "R0478", "R0482", "R0435")
+SHORT_LOSSES = (
+    (63, 17),
+    (64, 17),
+    (65, 17),
+    (32, 64),
+    (33, 64),
+    (254, 127),
+    (255, 127),
+    (256, 127),
+    (255, 128),
+    (255, 129),
+)
+ORDERED_BOUNDARIES = (
+    (64, 17),
+    (255, 127),
+    (2048, 33),
+    (2049, 40),
+    (4095, 41),
+    (4096, 41),
+    (8193, 47),
+    (16384, 48),
+    (16385, 64),
+    (4096, 65),
+)
 TALL_CONTROLS = ("R0012", "R0016", "R0020", "R0260", "R0266", "R0436", "R0477", "R0481")
 TALL = (
     (511, 3),
@@ -199,7 +258,7 @@ TALL = (
     (65535, 3),
     (65536, 2),
 )
-EXTRA = ((512, 128), (2048, 256), (8192, 128), (16384, 4), (3073, 129), *TALL)
+EXTRA = ((512, 128), (2048, 256), (8192, 128), (16384, 4), (3073, 129), *TALL, *ORDERED_BOUNDARIES)
 MATRIX_CASES = ("R0174", "R0221", "R0251", "R0384")
 MATRIX_EXTRA = ((64, 8), (3073, 129), (16384, 4))
 MATRIX_LOSSES = ("R0321", "R0408", "R0460", "R0464", "R0468")
@@ -214,6 +273,8 @@ FALLBACK_CONTROLS = (
     *MATRIX_CONTROLS,
     *VECTOR_CONTROLS,
     *TALL_CONTROLS,
+    *DISTANCE_MATRICES,
+    *DISTANCE_VECTORS,
 )
 # Exercise distinct tail widths as well as a vector tile boundary. Preserve
 # the older shape order and random streams when extending the replay.
@@ -222,10 +283,14 @@ VECTOR_SWEEP = ((2047,), (2048,), (2049,))
 
 
 def _shapes(case):
+    if case in DISTANCE_MATRICES:
+        return ((64, 17), (255, 127), (4096, 33))
+    if case in DISTANCE_VECTORS:
+        return ((1088,), (32385,), (2049,))
     if case in TALL_CONTROLS:
         return ((2049, 8), (65535, 3), (65536, 2))
     if case in MATRIX_LOSSES:
-        return ((256, 256), (4096, 256), *MATRIX_SWEEP, *TALL, (65536, 1))
+        return ((256, 256), (4096, 256), *MATRIX_SWEEP, *TALL, (65536, 1), *SHORT_LOSSES)
     if case in MATRIX_CASES:
         return ((256, 256), (4096, 256), *MATRIX_EXTRA, *MATRIX_SWEEP)
     if case in MATRIX_CONTROLS:
@@ -316,7 +381,7 @@ def data(case, initial):
             # Retain the row broadcasts and keep square roots and divisors in domain.
             positive = (
                 case == "R0209"
-                or (case in ("R0463", "R0464", "R0468") and k == 0)
+                or (case in ("R0463", "R0464", "R0468", "R0478", "R0479") and k == 0)
                 or (case in ("R0174", "R0188", "R0471") and k == 1)
             )
             values = rng.uniform(0.25 if positive else -1, 1, size=shape[-x.ndim :])
@@ -329,7 +394,7 @@ def data(case, initial):
             xs.append(values.astype("f"))
         label = (
             str(np.prod(shape))
-            if j < 2 and case not in TALL_CONTROLS
+            if j < 2 and case not in (*TALL_CONTROLS, *DISTANCE_MATRICES, *DISTANCE_VECTORS)
             else "extra-" + "x".join(map(str, shape))
         )
         yield label, xs
@@ -338,13 +403,21 @@ def data(case, initial):
 def compare_outputs(case, out, expected):
     """Compare scalar values only for reviewed keepdims migrations."""
     if expected.ndim == 0:
-        matrix = case in (*MATRIX_LOSSES, "R0209", "R0471", "R0188", "R0436", "R0477")
+        matrix = case in (
+            *MATRIX_LOSSES,
+            *DISTANCE_MATRICES,
+            "R0209",
+            "R0471",
+            "R0188",
+            "R0436",
+            "R0477",
+        )
         shape = (1, 1) if matrix else (1,)
         if out.shape != shape or out.dtype != np.float32:
             raise ValueError(f"Unexpected reduction output in {case}: {out.shape} {out.dtype}")
         out = out.reshape(())
-        if case in ("R0320", "R0321"):
-            # The driver wraps the float32 mean in float(). Widen only the
+        if case in ("R0320", "R0321", "R0125", "R0126"):
+            # The driver wraps the float32 result in float(). Widen only the
             # migrated value, never round the reference or accept a lower dtype.
             if expected.dtype != np.float64:
                 raise ValueError(f"Expected a Python float in {case}")
