@@ -57,11 +57,64 @@ REVIEWED = {
         "fe0f0c141b3e14c660a7f1c0a81551c4e7bc2107ff7df134e93188e4fb37e8ea",
         "0b349e8e8bcc72f3b1d80ac285d1f5608ba6b67a50d6d02eb2d4b388bedd5890",
     ),
+    # Fallback controls use operations outside the vector program.
+    "R0210": (
+        "deec05ed6d8b82c52384b82e23517232ef5c5d78cdb711a8d848659f57ccee29",
+        "b1f5695fa3086df52798238bb4c56b2605aca2edd60bb308e40bd4c89523d638",
+    ),
+    "R0454": (
+        "b4c0acbdb9bf24a4144703b37995c215acd479fea4fd98b6a7e54955a2a56e05",
+        "2c28f599d9b5d58a6fb95aa2059439242dc4dda7d9c4ba6915ac7a36194164b9",
+    ),
+    "R0457": (
+        "2551d7c35fceaced240ce8466424e6c7439f26f9832f7259b831b0dea3d37b9a",
+        "020bf88a04180e9b3a7693708b859e51796e53b054d9907076a69e4830dacc70",
+    ),
+    "R0480": (
+        "aa5f33c5e9388906c87bad7a9d27b39595f39bd1595c0fff402a295552c8c7de",
+        "f6fae6e88bcf70fdba1af3014ba4a94ae56d23cf3100aff6d66b5c206409d7a1",
+    ),
+    "R0497": (
+        "15667a0cc948500011b55cf1b8a59b591bfd328ebb58ad6c08dd24672117d2fc",
+        "3c14049d25aa6005730125556796498e122216fa66ace4c5a4c0739490924938",
+    ),
+    # Rank variants of signal power, Gaussian, exponential and normalization.
+    "R0272": (
+        "4a5522ccf631298a7de24c19ec9e8616f8ffe1cc4dc3ce9d67e9af6a713fe5a7",
+        "d36d4cac02432105ab9e8139d35887c2b113ecba08a7cad734d804b9b7319396",
+    ),
+    "R0453": (
+        "c7b6b6451048815afa4c13f680f5d5f26e8407578b885474f655d7d34888c2c5",
+        "759575cafd90a673889a1b4025e4ffa1fc1854292b8a52b5be065c10cb63f431",
+    ),
+    "R0485": (
+        "6ee92344cbe7d8cdeaa4b194f274ff06e05dd63a9f0a8279c2f4495b40ef6588",
+        "fe5737fdbd17607f8c5c39f0e5ea7f9dd8694b77905f355f8705a28fc42c114a",
+    ),
+    "R0561": (
+        "7633a45994c8ad899c73b1ce535eeb70d7066549a1d17167ed9a776b015b076a",
+        "eabd34e49818ef22c4f93d7461a932681b5f7c738ecd5ee5a9082f6000f15694",
+    ),
 }
 EXTRA = ((512, 128), (2048, 256), (8192, 128), (16384, 4), (3073, 129))
 MATRIX_CASES = ("R0174", "R0221", "R0251", "R0384")
 MATRIX_EXTRA = ((64, 8), (3073, 129), (16384, 4))
-TOTAL = 3 * (len(sci.CASES) + len(REVIEWED)) + len(EXTRA) + len(MATRIX_CASES) * len(MATRIX_EXTRA)
+FALLBACK_CONTROLS = ("R0210", "R0454", "R0457", "R0480", "R0497")
+# Exercise distinct tail widths as well as a vector tile boundary. Preserve
+# the older shape order and random streams when extending the replay.
+MATRIX_SWEEP = ((31, 17), (257, 128), (1601, 127))
+VECTOR_SWEEP = ((2047,), (2048,), (2049,))
+
+
+def _shapes(case):
+    if case in MATRIX_CASES:
+        return ((256, 256), (4096, 256), *MATRIX_EXTRA, *MATRIX_SWEEP)
+    if case in ("R0272", "R0453", "R0485"):
+        return ((256, 256), (4096, 256), *MATRIX_SWEEP)
+    return ((65536,), (1048576,), *(VECTOR_SWEEP if case == "R0561" else ()))
+
+
+TOTAL = 3 * len(sci.CASES) + len(EXTRA) + sum(1 + len(_shapes(key)) for key in REVIEWED)
 
 
 def sha(data):
@@ -133,16 +186,15 @@ def data(case, initial):
                 yield f"extra-{h}x{w}", [rng.uniform(-1, 1, (h, w)).astype("f")]
         return
     yield "original", initial
-    matrix = case in MATRIX_CASES
-    shapes = ((256, 256), (4096, 256), *MATRIX_EXTRA) if matrix else ((65536,), (1048576,))
-    for j, shape in enumerate(shapes):
+    for j, shape in enumerate(_shapes(case)):
         rng = np.random.default_rng([910, int(case[1:]), *shape])
         xs = []
         for k, x in enumerate(initial):
             # Retain the row broadcasts and keep square roots and divisors in domain.
             positive = (case, k) in (("R0174", 1), ("R0463", 0))
             xs.append(rng.uniform(0.25 if positive else -1, 1, size=shape[-x.ndim :]).astype("f"))
-        yield str(np.prod(shape)) if j < 2 else f"extra-{shape[0]}x{shape[1]}", xs
+        label = str(np.prod(shape)) if j < 2 else "extra-" + "x".join(map(str, shape))
+        yield label, xs
 
 
 def benchmark(args):
@@ -170,9 +222,13 @@ def benchmark(args):
     for case, source, text in programs(args.archive, info):
         oracle, initial = original(source)
         eager = forward(case, text, initial)
+        capture = time.perf_counter_ns()
         compiled = ap.compile(eager)
+        capture_us = (time.perf_counter_ns() - capture) / 1000
         for scale, xs in data(case, initial):
             before = fingerprint(xs)
+            previous = compiled.template_cache_info()
+            first = {}
             expected = np.asarray(oracle(*xs))
             timings = {"eager": [], "compiled": []}
             methods = (("eager", eager), ("compiled", compiled))
@@ -183,6 +239,8 @@ def benchmark(args):
                     if sync():
                         raise RuntimeError("Device synchronization failed")
                     elapsed = (time.perf_counter_ns() - start) / 1000
+                    if i == -args.warmup:
+                        first[name] = elapsed
                     if i >= 0:
                         timings[name].append(elapsed)
                     if i in (-args.warmup, args.rounds - 1):
@@ -200,6 +258,11 @@ def benchmark(args):
                 raise RuntimeError("An input changed during measurement")
             us = {k: statistics.median(t) for k, t in timings.items()}
             plan = compiled.fusion_plan()
+            if all(v == "1" for v in info["policy"].values()) and bool(plan) == (
+                case in FALLBACK_CONTROLS
+            ):
+                raise RuntimeError(f"Unexpected route in {case} {scale}")
+            current = compiled.template_cache_info()
             rows.append(
                 {
                     "case": case,
@@ -207,9 +270,14 @@ def benchmark(args):
                     "input_sha256": before,
                     "source_sha256": sha(source.encode()),
                     "migration_sha256": sha(text.encode()),
+                    "capture_us_per_function": capture_us,
+                    "first_call_us": first,
+                    "template_hits": current.hits - previous.hits,
+                    "template_misses": current.misses - previous.misses,
                     "median_us": us,
                     "samples_us": timings,
                     "plan": plan,
+                    "fallback_control": case in FALLBACK_CONTROLS,
                 }
             )
             print(case, scale, us, [s["kind"] for s in plan] or ["fallback"])

@@ -106,6 +106,38 @@ execution. Ordinary functions without the decorator retain their behavior.
   pairs. The trained parameters describe the 910, including width-dependent
   transfer costs. Recheck them when hardware or runtime versions change.
 
+### Reuse across input shapes
+
+With `ASNUMPY_910_COST=1`, each decorated function keeps up to 64 exact
+input-shape plans. For eligible vector graphs it can also retain eight
+layout templates. The template records feasible groups and their
+dependencies. It retains neither device buffers nor user inputs. View the
+two cache statistics separately after invoking a function.
+
+```python
+print(forward.cache_info())
+print(forward.template_cache_info())
+print(forward.fusion_plan())
+```
+
+On an exact-shape miss the compiler checks concrete broadcasts and size
+limits. It classifies the shapes of every node by rank, singleton axes
+and equality on each right-aligned axis. For example, a matrix plus a
+row vector can share search structure across `(8, 8) + (8,)` and
+`(31, 17) + (17,)`. A column broadcast requires a different layout.
+The compiler evaluates the existing 910 cost model using the new sizes,
+including tail widths and vector waves. It reconstructs the selected
+multi-step partition, validates it and emits instructions only for the
+winning groups. The same layout can therefore choose different partitions
+for a short matrix and a tall one. Specialized column normalization
+continues to select tiles independently for each exact shape.
+
+The search keeps the original candidate order and uses integer sets of
+pending node indices. Partial plans share predecessor states. Edges with
+the same cost features share one estimate per decision. Graphs exceeding
+the search budget still use greedy grouping. Native input checks run on
+every invocation, including exact-shape cache hits.
+
 ### Real-world replay
 
 Use the audited NumPilot-scientific checkout providing
@@ -121,6 +153,48 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   python examples/benchmark_fusion_routing.py /path/to/numpilot-benchmark-realworld-v2.zip \
   --warmup 10 --rounds 30 --output routing.json
 ```
+
+### Layout-template measurements on Ascend 910
+
+The expanded replay covers 21 realworld-v2 program IDs and 104 inputs
+(21 original drivers and 83 shape variants). Four additional IDs change
+the input rank of existing formulas. Another five exercise explicit eager
+fallbacks. The replay records function capture, first calls, cache activity
+and warm calls separately. Use a fresh process for each run.
+
+The paired evaluation loaded the planner at `4d63782` and the new planner
+with separate cost modules and the same native 910 build. All 104 inputs
+passed NumPy checks in each of three processes. The 45 multi-step, 44
+single-step and 15 fallback decisions agreed across planners. Of 81
+inputs that exercised the layout cache, 15 built templates and 66 reused
+one. The eight column normalization shapes used the exact tiling path.
+
+The table shows median microseconds across inputs after taking the median
+within each process, then across processes. New-wrapper calls start with
+empty caches. A shape stream reuses one wrapper per program. Planning
+probes exclude device work. Calls start with NumPy arrays and end after
+device synchronization and download. Capture is outside the call unless
+explicitly included.
+
+| Measurement | Inputs | Previous | Current |
+| --- | ---: | ---: | ---: |
+| Multi-step planning with empty caches | 45 | 1276 | 451 |
+| Multi-step planning after a compatible shape | 39 | 1277 | 197 |
+| First call with a new wrapper | 45 | 2590 | 1629 |
+| Capture plus first call with a new wrapper | 45 | 4315 | 3713 |
+| First call after a compatible shape | 39 | 2760 | 1030 |
+| Warm multi-step call | 45 | 506 | 512 |
+| Single-step planning with empty caches | 44 | 72 | 85 |
+
+Each planning probe used 12 repetitions. Each empty-cache comparison used
+four new wrappers per input per process. The shape stream used one first
+call per distinct input shape per process, 10 warmup iterations and 30
+rotating timed iterations. The device runtime was initialized before
+measurement. The main benefit was lower first-call latency for multi-step
+graphs. Single-step template setup adds overhead on the first shape. The
+median paired warm speed ratio across all inputs was 0.999.
+
+### Historical routing experiment at `4d63782`
 
 On the test 910 with CANN 9.2.1, all 53 input groups across 12 programs
 passed in three processes. These include 12 original drivers and 41
