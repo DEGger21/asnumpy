@@ -273,3 +273,49 @@ def test_input_guard_cache_and_columns():
         a, b = map(ap.ndarray.from_numpy, (x, bias))
         np.testing.assert_allclose(run(a, b).to_numpy(), np.exp(-np.square(x - bias)), rtol=3e-6)
         assert [step["kind"] for step in run.fusion_plan()] == expected
+
+
+def _standard(x):
+    m = ap.mean(x, axis=0, keepdims=True)
+    return (x - m) / (ap.std(x, axis=0, keepdims=True) + 1)
+
+
+def _zscore(x):
+    return (x - ap.mean(x, axis=0)) / ap.std(x, axis=0)
+
+
+@pytest.mark.parametrize("fn", [_standard, _normalized, _zscore])
+@pytest.mark.parametrize(
+    "shape", [(4, 4), (32, 128), (128, 256), (256, 256), (256, 64), (512, 128)]
+)
+def test_column_normalization(fn, shape):
+    run = ap.compile(fn)
+    x = _inputs(shape)[0]
+    for host in (x, x + np.float32(10000), np.full_like(x, 0.25)):
+        arg = ap.ndarray.from_numpy(host)
+        expected = fn(arg).to_numpy()
+        actual = run(arg)
+        np.testing.assert_array_equal(actual.to_numpy(), expected)
+        np.testing.assert_array_equal(arg.to_numpy(), host)
+        assert actual.shape == host.shape and actual.dtype == host.dtype
+        if hasattr(_core, "_column_normalize"):
+            assert [s["kind"] for s in run.fusion_plan()] == ["column_normalize"]
+    if hasattr(_core, "_column_normalize"):
+        assert run.cache_info().hits == 2
+
+
+@pytest.mark.skipif(not hasattr(_core, "_column_normalize"), reason="native fusion disabled")
+def test_column_rejections_and_cost():
+    def sample(x):
+        return (x - ap.mean(x, axis=0)) / (ap.std(x, axis=0, ddof=1) + 1)
+
+    a = ap.ndarray.from_numpy(_inputs((64, 128))[0])
+    f = ap.compile(sample)
+    np.testing.assert_array_equal(f(a).to_numpy(), sample(a).to_numpy())
+    assert not f.fusion_plan()
+    assert _core._column_normalize(a, 2) is None
+    fn = ap.compile(_normalized)
+    for shape, count in [((4096, 256), 5), ((16384, 4), 0), ((20480, 16), 0), ((256, 256), 1)]:
+        arg = ap.ndarray.from_numpy(_inputs(shape)[0])
+        np.testing.assert_array_equal(fn(arg).to_numpy(), _normalized(arg).to_numpy())
+        assert len(fn.fusion_plan()) == count

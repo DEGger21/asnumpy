@@ -66,16 +66,19 @@ install(TARGETS _core
 option(ASNUMPY_ENABLE_FUSION "Build experimental Ascend C fusion kernels for 910B" OFF)
 if(ASNUMPY_ENABLE_FUSION)
     find_program(BISHENG_EXECUTABLE bisheng HINTS "${ASCEND_CANN_PATH}/bin" REQUIRED)
-    set(pair_src "${CMAKE_SOURCE_DIR}/csrc/fusion/elementwise.asc")
-    set(pair_obj "${CMAKE_CURRENT_BINARY_DIR}/asnumpy_fused_pair.o")
-    add_custom_command(
-        OUTPUT "${pair_obj}"
-        COMMAND "${BISHENG_EXECUTABLE}" -x asc --npu-arch=dav-2201 -O2 -fPIC
-                -c "${pair_src}" -o "${pair_obj}"
-        DEPENDS "${pair_src}"
-        VERBATIM)
-    set_source_files_properties("${pair_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    foreach(kernel IN ITEMS elementwise columns)
+        set(src "${CMAKE_SOURCE_DIR}/csrc/fusion/${kernel}.asc")
+        set(obj "${CMAKE_CURRENT_BINARY_DIR}/asnumpy_${kernel}.o")
+        add_custom_command(
+            OUTPUT "${obj}"
+            COMMAND "${BISHENG_EXECUTABLE}" -x asc --npu-arch=dav-2201 -O2 -fPIC
+                    -c "${src}" -o "${obj}"
+            DEPENDS "${src}"
+            VERBATIM)
+        set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        target_sources(_core PRIVATE "${obj}")
+    endforeach()
     set_property(SOURCE module.cpp APPEND PROPERTY COMPILE_DEFINITIONS ASNUMPY_ENABLE_FUSION)
-    target_sources(_core PRIVATE bind_fusion.cpp "${pair_obj}")
+    target_sources(_core PRIVATE bind_fusion.cpp)
     target_link_libraries(_core PRIVATE ascendc_runtime)
 endif()

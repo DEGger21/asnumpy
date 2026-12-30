@@ -27,6 +27,8 @@
 
 extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t);
+extern "C" bool AsNumpyColumnLayout(uint32_t, uint32_t);
+extern "C" int AsNumpyColumnNormalize(void*, void*, uint32_t, uint32_t, float);
 namespace {
 bool SupportsArray(const NPUArray& x) {
     constexpr int64_t maxElements = 1LL << 28;
@@ -107,6 +109,17 @@ py::object RunProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
     return Finish(rc, std::move(result));
 }
 
+py::object ColumnNormalize(const NPUArray& x, float offset) {
+    if (!SupportsArray(x) || x.shape.size() != 2 || !AsNumpyColumnLayout(x.shape[0], x.shape[1]) ||
+        (offset != 0.0f && offset != 1.0f) || !Is910B())
+        return py::none();
+    NPUArray result(x.shape, ACL_FLOAT);
+    if (!SupportsArray(result))
+        return py::none();
+    const int rc = AsNumpyColumnNormalize(x.device_address(), result.device_address(), x.shape[0], x.shape[1], offset);
+    return Finish(rc, std::move(result));
+}
+
 py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, uint32_t mode) {
     if (mode > 1)
         return py::none();
@@ -116,6 +129,8 @@ py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, ui
 } // namespace
 
 void bind_fusion(pybind11::module_& module) {
+    module.def("_column_normalize", &ColumnNormalize);
+    module.def("_column_layout", &AsNumpyColumnLayout);
     module.def("_fused_pair", &FusedPair);
     module.def("_fusion_program", &RunProgram);
     module.def("_fusion_supported", [](const NPUArray& x) { return SupportsArray(x) && Is910B(); });

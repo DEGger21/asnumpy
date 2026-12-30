@@ -30,15 +30,15 @@ import asnumpy as ap
 from . import _core
 from .array import full
 from .math import absolute, add, divide, exp, multiply, negative, sqrt, square, subtract
-from .statistics import mean
+from .statistics import mean, std
 from .utils import ndarray
 
 # Opcode order is shared with Evaluate in csrc/fusion/elementwise.asc.
 _VECTOR = ("add", "subtract", "multiply", "divide", "absolute", "square", "sqrt", "negative", "exp")
 _OPS = dict(
     zip(
-        (*_VECTOR, "mean", "full"),
-        (add, subtract, multiply, divide, absolute, square, sqrt, negative, exp, mean, full),
+        (*_VECTOR, "mean", "full", "std"),
+        (add, subtract, multiply, divide, absolute, square, sqrt, negative, exp, mean, full, std),
         strict=True,
     )
 )
@@ -67,6 +67,15 @@ def _lower(expr, names, nodes):
     # Stay within the pure, fixed-arity AsNumpy subset. Never run user code to trace.
     if isinstance(expr, ast.BinOp) and type(expr.op) in _BINARY:
         op, inputs = _BINARY[type(expr.op)], [expr.left, expr.right]
+        if (
+            op == "add"
+            and isinstance(expr.right, ast.Constant)
+            and type(expr.right.value) is int
+            and expr.right.value == 1
+        ):
+            left = _lower(expr.left, names, nodes)
+            unit = nodes.setdefault(_Node("unit", ()), len(nodes))
+            return nodes.setdefault(_Node("add", (left, unit)), len(nodes))
     elif (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -98,12 +107,18 @@ def _lower(expr, names, nodes):
             raise ValueError
         attrs = (shape, float(value).hex())
         inputs = []
-    elif op == "mean":
-        if len(inputs) != 1 or [k.arg for k in expr.keywords] != ["axis", "keepdims"]:
+    elif op in ("mean", "std"):
+        if len(inputs) != 1 or [k.arg for k in expr.keywords] not in (
+            ["axis"],
+            ["axis", "keepdims"],
+        ):
             raise ValueError
-        axis, keep = (ast.literal_eval(k.value) for k in expr.keywords)
-        if type(axis) is not int or axis != 0 or keep is not True:
+        axis = ast.literal_eval(expr.keywords[0].value)
+        keep = len(expr.keywords) == 2 and ast.literal_eval(expr.keywords[1].value)
+        if type(axis) is not int or axis != 0 or type(keep) is not bool:
             raise ValueError
+        if not keep:
+            attrs = (False,)
     elif (
         op not in _VECTOR
         or len(inputs) != (2 if op in _VECTOR[:4] else 1)
@@ -182,6 +197,7 @@ class _Step(NamedTuple):
     program: tuple = ()
     constants: tuple = ()
     reduce: int = 0
+    column_offset: int | None = None
 
 
 def _shapes(graph, inputs):
@@ -228,9 +244,61 @@ def _pack(nodes, shapes, group, reduce):
     return tuple(arrays), tuple(code), tuple(float.fromhex(nodes[i].attr[1]) for i in const)
 
 
+def _column_pattern(graph):
+    """Match either x.std or NumPilot's two-pass expansion, including the shared producer."""
+    nodes = graph.nodes
+    root = nodes[-1]
+    if graph.arity != 1 or root.op != "divide":
+        return None
+    center, scale = root.args
+    numerator = nodes[center]
+    if numerator.op != "subtract" or numerator.args[0] != 0:
+        return None
+    mu = nodes[numerator.args[1]]
+    if mu.op != "mean" or mu.args != (0,):
+        return None
+    offset = 0
+    if nodes[scale].op == "add":
+        scale, coeff = nodes[scale].args
+        if nodes[coeff] not in (
+            _Node("unit", ()),
+            _Node("full", (), ((1, 1), float(1).hex())),
+        ):
+            return None
+        offset = 1
+    if nodes[scale] == _Node("std", (0,), mu.attr):
+        return offset
+    if nodes[scale].op != "sqrt":
+        return None
+    variance = nodes[nodes[scale].args[0]]
+    if variance.op != "mean" or variance.attr != mu.attr:
+        return None
+    if nodes[variance.args[0]] != _Node("square", (center,)):
+        return None
+    return offset
+
+
+def _prefer_columns(shape):
+    """Only admit the bounded 910 layouts with a verified FP32 reduction order."""
+    return len(shape) == 2 and hasattr(_core, "_column_layout") and _core._column_layout(*shape)
+
+
 def _schedule(graph, inputs):
     """Grow groups backwards from consumers. Materialize shared producers exactly once."""
     nodes = graph.nodes
+    offset = _column_pattern(graph)
+    if offset is not None and _prefer_columns(inputs[0]):
+        ops = tuple(n.op for n in nodes[1:] if n.op not in ("unit", "full"))
+        return (_Step(len(nodes) - 1, (0,), ops, column_offset=offset),)
+    # Calibration for the expanded two-pass formula only. On tall, narrow
+    # matrices the repeated row copies cost more than the saved launches.
+    if offset == 1 and len(inputs[0]) == 2 and any(n.op == "full" for n in nodes):
+        rows, cols = inputs[0]
+        if 12288 <= rows <= 32768 and cols in (4, 8, 16, 32, 64):
+            return ()
+    # New syntax must never leak into the original vector planner.
+    if any(n.op in ("std", "unit") or (n.op == "mean" and n.attr) for n in nodes):
+        return ()
     shapes = _shapes(graph, inputs)
     users = Counter(a for node in nodes for a in node.args)
     steps = []
@@ -294,7 +362,12 @@ def _execute(graph, steps, inputs):
     values = list(inputs) + [None] * (len(graph.nodes) - len(inputs))
     for step in steps:
         args = tuple(values[i] for i in step.inputs)
-        if step.program:
+        if step.column_offset is not None:
+            raw = _core._column_normalize(args[0], step.column_offset)
+            if raw is None:
+                raise RuntimeError("device rejected a scheduled column reduction")
+            value = ndarray(raw)
+        elif step.program:
             # Keep the original pair ABI as a fast path for common two-op calls.
             if step.program in ((0x102, 0x260), (0x101, 0x263)) and not step.reduce:
                 raw = _core._fused_pair(*args, int(step.program[0] == 0x101))
@@ -325,7 +398,7 @@ def compile(fn):
         raise TypeError("compile expects a function")
     graph = _capture(fn)
     code = getattr(fn, "__code__", None)
-    ops = {node.op for node in graph.nodes if node.op != "arg"} if graph else set()
+    ops = {node.op for node in graph.nodes if node.op not in ("arg", "unit")} if graph else set()
     counters = {"fused": 0, "fallback": 0}
     latest = ()
 
@@ -385,7 +458,13 @@ def compile(fn):
                 "output": s.output,
                 "inputs": s.inputs,
                 "ops": s.ops,
-                "kind": "map_reduce" if s.reduce else "vector" if s.program else "eager",
+                "kind": "column_normalize"
+                if s.column_offset is not None
+                else "map_reduce"
+                if s.reduce
+                else "vector"
+                if s.program
+                else "eager",
             }
             for s in latest
         ]
