@@ -1001,37 +1001,50 @@ def compile(fn):
         except ValueError:
             return ()
 
-    def compatible(args):
+    def checked_shapes(args):
         if len(args) != graph.arity or fn.__code__ is not code:
-            return False
+            return None
         scope = fn.__globals__
         if scope.get("ap") is not ap or any(getattr(ap, op, None) is not _OPS[op] for op in ops):
-            return False
+            return None
         if graph.upload or "full" in ops:
             if scope.get("np") is not np or ap.ndarray is not ndarray:
-                return False
+                return None
         if (
             graph.upload
             and scope.get("isinstance", fn.__builtins__.get("isinstance"))
             is not builtins.isinstance
         ):
-            return False
-        return all(
-            (type(v) is ndarray or (graph.upload and type(v) is np.ndarray))
-            and (not numpy_fp32 or type(v) is not np.ndarray or v.flags.c_contiguous)
-            and v.dtype == np.float32
-            and v.ndim > 0
-            and 0 not in v.shape
-            and math.prod(v.shape) <= 1 << 28
-            for v in args
-        )
+            return None
+        shapes = []
+        for v in args:
+            if type(v) is ndarray:
+                shape = _core._fusion_shape(v)
+                if shape is None:
+                    return None
+            elif graph.upload and type(v) is np.ndarray:
+                shape = v.shape
+                if (numpy_fp32 and not v.flags.c_contiguous) or v.dtype != np.float32:
+                    return None
+                if not shape or 0 in shape or math.prod(shape) > 1 << 28:
+                    return None
+            else:
+                return None
+            shapes.append(shape)
+        return tuple(shapes)
 
     @functools.wraps(fn)
     def run(*args, **kwargs):
         nonlocal latest
         latest = ()
-        if graph and not kwargs and hasattr(_core, "_fused_pair") and compatible(args):
-            steps = plan(tuple(v.shape for v in args))
+        if (
+            graph
+            and not kwargs
+            and hasattr(_core, "_fused_pair")
+            and hasattr(_core, "_fusion_shape")
+        ):
+            shapes = checked_shapes(args)
+            steps = plan(shapes) if shapes is not None else ()
             if steps:
                 single = steps[0]
                 if (
@@ -1054,7 +1067,7 @@ def compile(fn):
                     args = tuple(
                         ndarray.from_numpy(v) if type(v) is np.ndarray else v for v in args
                     )
-                if all(_core._fusion_supported(v) for v in args):
+                if not graph.upload or all(_core._fusion_supported(v) for v in args):
                     result = _execute(graph, steps, args)
                     latest = steps
                     counters["fused"] += 1

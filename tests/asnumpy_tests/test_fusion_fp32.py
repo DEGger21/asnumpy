@@ -230,7 +230,13 @@ def test_ordered_compact_dma_tails(ordered, rows, cols):
         (8193, 31, True),
         (65535, 3, True),
         (65536, 32, True),
-        (4096, 33, False),
+        (2047, 33, False),
+        (2048, 33, True),
+        (2048, 40, True),
+        (2048, 41, False),
+        (4095, 64, False),
+        (4096, 64, True),
+        (4096, 65, False),
     ],
 )
 def test_ordered_schedule_preserves_row_order(ordered, monkeypatch, rows, cols, parallel):
@@ -260,6 +266,6 @@ def test_ordered_schedule_preserves_row_order(ordered, monkeypatch, rows, cols, 
 
 
 def test_ordered_parallel_width_guard(ordered):
-    x = ap.ndarray.from_numpy(np.ones((4096, 33), dtype="f"))
+    x = ap.ndarray.from_numpy(np.ones((4096, 65), dtype="f"))
     assert _core._ordered_normalize(x, 1, True) is None
     assert _core._ordered_normalize(x, 1) is not None

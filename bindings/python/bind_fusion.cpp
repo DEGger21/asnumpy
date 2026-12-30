@@ -14,6 +14,7 @@
  * limitations under the License.
  ******************************************************************************/
 
+#include <asnumpy/utils/device_memory_pool.hpp>
 #include <asnumpy/utils/npu_array.hpp>
 #include <acl/acl.h>
 #include <cmath>
@@ -29,6 +30,7 @@
 
 extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t);
+extern "C" uint32_t AsNumpyMatrixWorkspace(uint32_t, uint32_t);
 extern "C" int AsNumpyLaunchMatrixMean(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
                                        uint64_t, uint64_t, float, float, float, uint32_t, float);
 extern "C" bool AsNumpyColumnLayout(uint32_t, uint32_t);
@@ -56,6 +58,17 @@ bool SupportsArray(const NPUArray& x) {
 bool Is910B() {
     const char* soc = aclrtGetSocName();
     return soc && std::string(soc).rfind("Ascend910B", 0) == 0;
+}
+
+// Return the exact shape only after all device and layout checks succeed.
+// Never hold an array or a device address in the Python plan cache.
+py::object FusionShape(const NPUArray& x) {
+    if (!SupportsArray(x) || !Is910B())
+        return py::none();
+    py::tuple shape(x.shape.size());
+    for (size_t i = 0; i < x.shape.size(); ++i)
+        shape[i] = x.shape[i];
+    return shape;
 }
 
 bool Broadcastable(const NPUArray& x, const NPUArray& v) {
@@ -105,13 +118,20 @@ py::object DispatchProgram(const NPUArray& x, const NPUArray& a, const NPUArray&
     scalars.resize(3);
     if (matrixScale) {
         NPUArray result(std::vector<int64_t>{1, 1}, ACL_FLOAT);
-        NPUArray parts(std::vector<int64_t>{32 * 8}, ACL_FLOAT);
-        if (!SupportsArray(result) || !SupportsArray(parts))
+        // Partial sums are private aligned scratch, with no tensor descriptor.
+        if (!SupportsArray(result))
             return py::none();
+        std::optional<DeviceBuffer> parts;
+        const size_t bytes = AsNumpyMatrixWorkspace(x.shape[0], x.shape[1]);
+        if (bytes) {
+            parts.emplace(asnumpy::DeviceMemoryPool::Allocate(bytes), bytes);
+            if (!parts->data() || reinterpret_cast<uintptr_t>(parts->data()) % 32)
+                return py::none();
+        }
         const int rc =
             AsNumpyLaunchMatrixMean(x.device_address(), a.device_address(), b.device_address(), result.device_address(),
-                                    parts.device_address(), x.shape[0], x.shape[1], mask, instructions.size(), words[0],
-                                    words[1], scalars[0], scalars[1], scalars[2], reduce, *matrixScale);
+                                    parts ? parts->data() : nullptr, x.shape[0], x.shape[1], mask, instructions.size(),
+                                    words[0], words[1], scalars[0], scalars[1], scalars[2], reduce, *matrixScale);
         return Finish(rc, std::move(result));
     }
     const uint32_t repeat = (x.shape != a.shape ? 1u : 0u) | (x.shape != b.shape ? 2u : 0u);
@@ -158,19 +178,20 @@ py::object ColumnNormalize(const NPUArray& x, float offset) {
 
 py::object OrderedNormalize(const NPUArray& x, float offset, bool parallel) {
     if (!SupportsArray(x) || x.shape.size() != 2 || x.shape[0] < 2 || x.shape[0] > 65536 || x.shape[1] < 2 ||
-        x.shape[1] > 4096 || (parallel && x.shape[1] > 32) || (offset != 0.0f && offset != 1.0f) || !Is910B())
+        x.shape[1] > 4096 || (parallel && x.shape[1] > 64) || (offset != 0.0f && offset != 1.0f) || !Is910B())
         return py::none();
     NPUArray result(x.shape, ACL_FLOAT);
     if (!SupportsArray(result))
         return py::none();
-    std::optional<NPUArray> stats;
+    std::optional<DeviceBuffer> stats;
     if (parallel) {
-        stats.emplace(std::vector<int64_t>{x.shape[1] * 8}, ACL_FLOAT);
-        if (!SupportsArray(*stats))
+        const size_t bytes = static_cast<size_t>(x.shape[1]) * 8 * sizeof(float);
+        stats.emplace(asnumpy::DeviceMemoryPool::Allocate(bytes), bytes);
+        if (!stats->data() || reinterpret_cast<uintptr_t>(stats->data()) % 32)
             return py::none();
     }
-    const int rc = AsNumpyOrderedNormalize(x.device_address(), result.device_address(),
-                                           stats ? stats->device_address() : nullptr, x.shape[0], x.shape[1], offset);
+    const int rc = AsNumpyOrderedNormalize(x.device_address(), result.device_address(), stats ? stats->data() : nullptr,
+                                           x.shape[0], x.shape[1], offset);
     return Finish(rc, std::move(result));
 }
 
@@ -227,5 +248,6 @@ void bind_fusion(pybind11::module_& module) {
     module.def("_fused_pair", &FusedPair);
     module.def("_fusion_program", &RunProgram);
     module.def("_matrix_mean_program", &MatrixMeanProgram);
+    module.def("_fusion_shape", &FusionShape);
     module.def("_fusion_supported", [](const NPUArray& x) { return SupportsArray(x) && Is910B(); });
 }

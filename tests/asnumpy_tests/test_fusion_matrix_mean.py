@@ -77,7 +77,23 @@ def _check(run, actual, expected):
 
 
 @pytest.mark.parametrize("fn", [_mae, _mse, _relative_rms, _percentage])
-@pytest.mark.parametrize("shape", [(1, 1), (4, 4), (31, 17), (257, 128), (1601, 127), (4096, 256)])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 1),
+        (4, 4),
+        (31, 17),
+        (64, 17),
+        (65, 17),
+        (32, 64),
+        (33, 64),
+        (1, 129),
+        (255, 127),
+        (257, 128),
+        (1601, 127),
+        (4096, 256),
+    ],
+)
 def test_matrix_mean(fn, shape):
     rng = np.random.default_rng(701)
     x, y = (rng.uniform(0.25, 1, size=shape).astype("f") for _ in range(2))
@@ -104,8 +120,9 @@ def test_matrix_mean_scales_rows_before_outer_sum():
 
 
 @pytest.mark.parametrize("last", [np.nan, np.inf, -np.inf])
-def test_matrix_mean_nonfinite_tail(last):
-    x = np.ones((33, 129), dtype="f")
+@pytest.mark.parametrize("shape", [(64, 17), (33, 129)])
+def test_matrix_mean_nonfinite_tail(last, shape):
+    x = np.ones(shape, dtype="f")
     x[-1, -1] = last
     y = np.zeros_like(x)
     dx, dy = ap.ndarray.from_numpy(x), ap.ndarray.from_numpy(y)
@@ -157,6 +174,15 @@ def test_matrix_mean_rechecks_operands_on_cache_hit():
         run(x, ap.ndarray.from_numpy(np.zeros((2, 7), dtype="f")))
     assert not run.fusion_plan()
     _check(run, run(x, y), expected)
+
+
+def test_fusion_shape_checks_each_operand():
+    x = ap.ndarray.from_numpy(np.ones((64, 17), dtype="f"))
+    assert _core._fusion_shape(x) == (64, 17)
+    assert _core._fusion_shape(x.astype(np.float16)) is None
+    # A one-row offset breaks the 32-byte alignment. Eight rows restore it.
+    assert _core._fusion_shape(x[1:]) is None
+    assert _core._fusion_shape(x[8:]) == (56, 17)
 
 
 def test_matrix_mean_freezes_policy(monkeypatch):

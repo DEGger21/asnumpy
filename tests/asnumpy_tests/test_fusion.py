@@ -110,8 +110,9 @@ def test_rebound_operator(monkeypatch):
     assert run.fusion_info()["fallback"] == 1
 
 
-def test_no_native_support(monkeypatch):
-    monkeypatch.delattr(_core, "_fused_pair", raising=False)
+@pytest.mark.parametrize("missing", ["_fused_pair", "_fusion_shape"])
+def test_no_native_support(monkeypatch, missing):
+    monkeypatch.delattr(_core, missing, raising=False)
     run = ap.compile(_migrated)
     x, a, b = _inputs((8,))
     np.testing.assert_allclose(run(x, a, b).to_numpy(), x * a + b)
