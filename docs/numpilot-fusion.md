@@ -120,12 +120,52 @@ and counters remain local to each wrapper.
 
 For a single-use chain the planner validates the input layout and encodes
 one program. Shared expressions, branches and failed layout checks retain
-the original planning paths. A nested 2-D mean with `keepdims=True` on
-axis 1 followed by axis 0 keeps both reductions in the original order.
-The planner can fuse vector operations on either side. With cost selection
-enabled, a pair of vector operations followed only by those two means
-remains eager. On the measured 910 the saved dispatch did not cover the
-extra routing cost.
+the original planning paths.
+
+### Two-axis matrix means
+
+With `ASNUMPY_910_COST=1`, the planner recognizes a map ending in
+`absolute` or `square`, a mean on axis 1 and then a mean on axis 0.
+Both means must retain dimensions. The optional last operation is a square
+root or multiplication by a finite FP32 constant of shape `(1, 1)`.
+The public Python expression stays unchanged.
+
+```python
+@ap.compile
+def mse(x, y):
+    rows = ap.mean(ap.square(x - y), axis=1, keepdims=True)
+    return ap.mean(rows, axis=0, keepdims=True)
+```
+
+The specialized plan requires dense, equally shaped FP32 matrices and a
+valid vector program. The planner checks the actual dimensions before
+selecting the plan. It avoids partition search for a complete match and
+keeps the exact-shape cache. Other expressions retain the previous
+partition or eager path.
+
+| Columns | Maximum rows selected by cost | Rows per vector tile |
+| ---: | ---: | ---: |
+| 1–32 | 65536 | 64 |
+| 33–64 | 65536 | 32 |
+| 65–2048 | 16384 | 1 |
+
+The plan reports a single `matrix_mean` step and returns shape `(1, 1)`.
+It launches two kernels. The first computes the vector prefix, masks
+padding, divides each row sum by its width and stores block partials.
+The second combines those partials, divides by the row count and applies
+the optional last operation. The distinction matters for large values.
+Four FP32 values of `1.2e38` overflow when summed together, but two
+successive means of a 2 × 2 matrix stay finite. The two means use
+exact power-of-two scaling or a shared integer significand calculation
+for correctly rounded division. This matters near the overflow limit
+when a scale follows the outer mean. The grouping of additions can still
+change rounding. The ordered FP32 policy below applies to column
+normalization only.
+
+The short-row path batches adjacent rows and uses one vector repeat per
+row. Above 64 columns each row uses a separate reduction. A shape sweep
+showed regressions on tall matrices with this layout, so the cost policy
+retains the previous path above 16384 rows.
 
 ### Matching the NumPy FP32 reduction order
 
@@ -141,7 +181,11 @@ matrix after upload.
 Each 910 vector core owns a stripe of columns. It accumulates rows in input
 order, carries FP32 sums across tiles and rounds division by the row count
 to nearest even. This avoids a one-ULP error in the mean that can dominate
-a centered, nearly constant column. Very tall inputs give up parallel
+a centered, nearly constant column. The kernel sets one vector mask per
+tile and keeps the dependency barrier between successive rows. For 2–7
+columns and at least 512 rows, it moves each tile contiguously and expands
+or compacts rows locally using reusable byte offsets. Eight-column inputs
+already match the DMA block size. Very tall inputs give up parallel
 reduction across rows. The switch is intended for numerical compatibility.
 It can be slower and can reproduce FP32 cancellation or overflow. For a
 more accurate statistical estimate, use `ASNUMPY_910_STABLE=1` with the
@@ -196,9 +240,77 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
-### Capture and planning measurements on Ascend 910
+### Matrix reduction measurements on Ascend 910
 
-The replay now covers 35 audited program IDs and 172 inputs, including
+With stable normalization and cost selection enabled, 125 of 172 inputs
+used fusion, up from 107 at `29c7d29`. The remaining 47 were fallback
+controls. The 30 matrix loss inputs cover R0321, R0408, R0460, R0464
+and R0468. Previously 18 stayed eager and 12 used four steps. All 30
+now use the two-kernel matrix plan. The other 142 inputs kept their plans.
+The benchmark checks the original NumPy drivers, eager migrations and
+compiled functions, including the scalar conventions documented below.
+
+Each of three processes compared the Python planner at `29c7d29` with the
+new planner on the same stock build with logging enabled. For each matrix
+input it rotated execution order, measured four cold calls, four warmups
+and fourteen warm calls. Pure planning uses ten fresh-cache probes on the
+12 previously planned inputs. The 18 previously eager inputs had no
+planning cost to compare. The figures below are medians in microseconds
+within process, across processes and then across inputs.
+
+| Measurement | Inputs | Previous | Current |
+| --- | ---: | ---: | ---: |
+| Planning with empty caches | 12 | 302.13 | 44.62 |
+| First invocation after compilation | 30 | 866.96 | 390.53 |
+| Compilation and first invocation | 30 | 1332.92 | 831.19 |
+| Warm invocation | 30 | 578.63 | 333.50 |
+
+All 30 matrix cases improved on both warm calls and first calls after
+compilation. Including compilation, 29 improved and the 4096 × 256 input
+of R0460 took 1.0% longer (2168 to 2189 µs). Timed invocations
+include uploads, dispatch, synchronization and download. Migration, data
+generation and process startup are excluded. The 142 unchanged routes
+used two cold calls, two warmups and six timed calls. Their median paired
+warm speed ratio was 1.004. Six of those inputs were over 5% slower in
+the main comparison. A separate follow-up of four sets of 40 alternating
+calls kept those differences within 1.2%.
+
+A device trace of R0408 and R0464 repeated three times showed eight
+compute tasks per pair before the change and four after it. Each program
+now launches `asnumpy_matrix_rows` and `asnumpy_finish_mean` once.
+
+A separate sweep with device-resident inputs and timed downloads checked
+74 synthetic cases. All passed the NumPy comparisons. Of 60 cases using
+the new plan, 58 ran faster. Mean absolute error took 355 to 394 µs at
+65535 × 3 and 349 to 362 µs at 65536 × 1. The other 14 retained the old
+plans due to the height limit. Their median ratio of previous to current
+time was 0.964, with mean absolute error at 65536 × 129 taking 464 to
+530 µs. These shapes remain candidates for further tuning.
+
+### Ordered FP32 column normalization on Ascend 910
+
+Separate processes ran the previous and current native builds in
+alternating order, with four warmups and 16 timed calls per mode. Across
+192 comparisons, finite results were bitwise identical. NaN positions
+and infinity signs agreed. The following medians in microseconds include
+synchronization and download, with inputs already on the device.
+
+| Shape | `29c7d29` | Current |
+| --- | ---: | ---: |
+| 16384 × 4 | 1680.92 | 813.48 |
+| 65535 × 3 | 6916.60 | 2819.34 |
+| 65536 × 2 | 7948.98 | 2856.85 |
+| 65536 × 8 | 3233.78 | 2977.72 |
+
+Ordered reduction still costs more than stable centering. In a separate
+comparison on the current build, 65536 × 2 took 2465 µs in ordered mode
+and 465 µs in stable mode. On 756 inputs, each mode matched its own
+reference within tolerance. The NumPy FP32 and FP64 references differed
+beyond that tolerance on 220 inputs.
+
+### Historical capture and planning measurements at `29c7d29`
+
+That replay covered 35 audited program IDs and 172 inputs, including
 35 original drivers. With stable centering and cost selection enabled,
 107 inputs used fusion, 18 stayed eager by cost and 47 exercised unsupported
 graphs. The 104 inputs retained from `db2ea39` preserved their source,
@@ -220,7 +332,7 @@ processes for each input, then across inputs. A cold capture builds a fresh
 wrapper with an empty syntax cache. Repeat compilation creates a second
 wrapper for the same function. The runtime is already initialized.
 
-| Measurement | Inputs | `db2ea39` | Current |
+| Measurement | Inputs | `db2ea39` | `29c7d29` |
 | --- | ---: | ---: | ---: |
 | Cold compile, one original input per program | 35 | 1078.65 | 412.04 |
 | Repeat compile, one original input per program | 35 | 1029.82 | 35.79 |

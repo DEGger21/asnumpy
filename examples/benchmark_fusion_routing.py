@@ -160,9 +160,6 @@ MATRIX_EXTRA = ((64, 8), (3073, 129), (16384, 4))
 MATRIX_LOSSES = ("R0321", "R0408", "R0460", "R0464", "R0468")
 MATRIX_CONTROLS = ("R0209", "R0458", "R0471", "R0188")
 VECTOR_CONTROLS = ("R0013", "R0259", "R0476", "R0492")
-# The cost policy keeps these two-operation prefixes eager before two
-# matrix reductions. Keep them distinct from unsupported graph controls.
-COST_EAGER = ("R0321", "R0408", "R0460")
 FALLBACK_CONTROLS = (
     "R0210",
     "R0454",
@@ -370,9 +367,12 @@ def benchmark(args):
             us = {k: statistics.median(t) for k, t in timings.items()}
             plan = compiled.fusion_plan()
             if all(v == "1" for v in info["policy"].values()) and bool(plan) == (
-                case in FALLBACK_CONTROLS or case in COST_EAGER
+                case in FALLBACK_CONTROLS
             ):
                 raise RuntimeError(f"Unexpected route in {case} {scale}")
+            if info["policy"]["ASNUMPY_910_COST"] == "1" and case in MATRIX_LOSSES:
+                if [s["kind"] for s in plan] != ["matrix_mean"]:
+                    raise RuntimeError(f"Missing matrix reduction in {case} {scale}")
             current = compiled.template_cache_info()
             rows.append(
                 {
@@ -396,7 +396,9 @@ def benchmark(args):
                     "samples_us": timings,
                     "plan": plan,
                     "fallback_control": case in FALLBACK_CONTROLS,
-                    "cost_eager": case in COST_EAGER and info["policy"]["ASNUMPY_910_COST"] == "1",
+                    "cost_eager": not plan
+                    and case not in FALLBACK_CONTROLS
+                    and info["policy"]["ASNUMPY_910_COST"] == "1",
                 }
             )
             print(case, scale, us, [s["kind"] for s in plan] or ["fallback"])
