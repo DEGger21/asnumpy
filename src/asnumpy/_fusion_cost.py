@@ -51,8 +51,6 @@ def norm_features(r, c, h, w):
 def vector_features(shape, broadcast, arity, ops, reduce, fused):
     n = math.prod(shape)
     cols = shape[-1] if broadcast else n
-    jobs = (n // cols) * _ceil(cols, 2048)
-    waves = _ceil(jobs, 32)
     if not fused:
         return (
             1,
@@ -63,12 +61,17 @@ def vector_features(shape, broadcast, arity, ops, reduce, fused):
             n * ops.count("exp"),
             int(broadcast),
         )
+    return _vector_terms(n, cols, broadcast, arity, len(ops), reduce)
+
+
+def _vector_terms(n, cols, broadcast, arity, op_count, reduce):
+    waves = _ceil((n // cols) * _ceil(cols, 2048), 32)
     return (
         1,
         int(bool(reduce)),
-        len(ops),
+        op_count,
         n * (arity + 1),
-        n * len(ops),
+        n * op_count,
         waves,
         waves * (cols % 8 != 0),
         waves * int(broadcast),
@@ -101,6 +104,11 @@ def broadcast_features(shape, arity, ops, constants, fused):
             n * len(ops),
             int(cols % 8 != 0),
         )
+    return _broadcast_terms(shape, arity, len(ops), ops.count("exp"), constants)
+
+
+def _broadcast_terms(shape, arity, op_count, exp_count, constants):
+    rows, cols = shape
     # Every 2048-element job is assigned to one of 32 vector blocks.
     # The residual row width matters beyond the 8-element DMA alignment.
     # Fit separate penalties for partial halves of the 128-float period
@@ -110,27 +118,38 @@ def broadcast_features(shape, arity, ops, constants, fused):
     last = waves if cols < 2048 else 0
     return (
         1,
-        len(ops),
+        op_count,
         arity,
         constants,
         waves,
         last * (tail > 32 and tail != 64),
         last * (tail > 96),
-        n * ops.count("exp"),
+        rows * cols * exp_count,
     )
+
+
+def fused_cost(shape, broadcast, arity, op_count, exp_count, reduce, constants):
+    """Use only the fused model for a cut. No opcode sequence is required."""
+    if broadcast and not reduce and len(shape) == 2:
+        features = _broadcast_terms(shape, arity, op_count, exp_count, constants)
+        return sum(a * b for a, b in zip(BROADCAST_WEIGHTS[1], features, strict=True))
+    n = math.prod(shape)
+    cols = shape[-1] if broadcast else n
+    return predict("vector", _vector_terms(n, cols, broadcast, arity, op_count, reduce))
+
+
+def eager_cost(shape, broadcast, arity, ops, reduce, constants):
+    if broadcast and not reduce and len(shape) == 2:
+        features = broadcast_features(shape, arity, ops, constants, False)
+        return sum(a * b for a, b in zip(BROADCAST_WEIGHTS[0], features, strict=True))
+    return predict("eager", vector_features(shape, broadcast, arity, ops, reduce, False))
 
 
 def vector_costs(shape, broadcast, arity, ops, reduce, constants=0):
     """Estimate resident eager and fused times in microseconds for one group."""
-    if broadcast and not reduce and len(shape) == 2:
-        costs = []
-        for fused, weights in enumerate(BROADCAST_WEIGHTS):
-            features = broadcast_features(shape, arity, ops, constants, fused)
-            costs.append(sum(a * b for a, b in zip(weights, features, strict=True)))
-        return tuple(costs)
-    return tuple(
-        predict(key, vector_features(shape, broadcast, arity, ops, reduce, fused))
-        for key, fused in (("eager", False), ("vector", True))
+    return (
+        eager_cost(shape, broadcast, arity, ops, reduce, constants),
+        fused_cost(shape, broadcast, arity, len(ops), ops.count("exp"), reduce, constants),
     )
 
 

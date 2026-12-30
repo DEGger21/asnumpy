@@ -318,7 +318,10 @@ def test_column_normalization(fn, shape):
 
 
 @pytest.mark.skipif(not hasattr(_core, "_column_normalize"), reason="native fusion disabled")
-def test_column_rejections_and_cost():
+@pytest.mark.parametrize("cost", ["0", "1"])
+def test_column_rejections_and_cost(monkeypatch, cost):
+    monkeypatch.setenv("ASNUMPY_910_COST", cost)
+
     def sample(x):
         return (x - ap.mean(x, axis=0)) / (ap.std(x, axis=0, ddof=1) + 1)
 
@@ -328,7 +331,7 @@ def test_column_rejections_and_cost():
     assert not f.fusion_plan()
     assert _core._column_normalize(a, 2) is None
     fn = ap.compile(_normalized)
-    for shape, count in [((4096, 256), 5), ((16384, 4), 0), ((20480, 16), 0), ((256, 256), 1)]:
+    for shape in ((4096, 256), (16384, 4), (20480, 16), (256, 256)):
         arg = ap.ndarray.from_numpy(_inputs(shape)[0])
         if os.getenv("ASNUMPY_910_STABLE") == "1":
             d = arg.to_numpy().astype("d")
@@ -338,4 +341,18 @@ def test_column_rejections_and_cost():
             assert [s["kind"] for s in fn.fusion_plan()] == [kind]
         else:
             np.testing.assert_array_equal(fn(arg).to_numpy(), _normalized(arg).to_numpy())
-            assert len(fn.fusion_plan()) == count
+            if shape == (4096, 256):
+                # At this height it is cheaper to materialize the row scale
+                # before dividing the matrix when cost selection is enabled.
+                suffix = (
+                    [("sqrt", "add"), ("divide",)] if cost == "1" else [("sqrt", "add", "divide")]
+                )
+                assert [s["ops"] for s in fn.fusion_plan()] == [
+                    ("mean",),
+                    ("subtract",),
+                    ("square",),
+                    ("mean",),
+                    *suffix,
+                ]
+            else:
+                assert len(fn.fusion_plan()) == int(shape == (256, 256))

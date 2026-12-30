@@ -213,7 +213,15 @@ def _shapes(graph, inputs):
         elif len(args) == 1 or shapes[args[0]] == shapes[args[1]]:
             shape = shapes[args[0]]
         else:
-            shape = np.broadcast_shapes(*(shapes[i] for i in args))
+            a, b = (shapes[i] for i in args)
+            # Most migrated graphs combine a row or all-ones constant
+            # with a matrix. Use NumPy for the remaining broadcast rules.
+            if len(a) < len(b):
+                a, b = b, a
+            if b == (1,) or (len(a) == 2 and b in ((1, 1), (a[1],), (1, a[1]))):
+                shape = a
+            else:
+                shape = np.broadcast_shapes(a, b)
         if math.prod(shape) > 1 << 28:
             raise ValueError
         shapes.append(shape)
@@ -286,119 +294,261 @@ def _prefer_columns(shape):
     return len(shape) == 2 and hasattr(_core, "_column_layout") and _core._column_layout(*shape)
 
 
-def _cuts(nodes, shapes, users, root, budget):
-    """Enumerate consumer-closed tiles. An external user forces materialization."""
-    op, args, _ = nodes[root]
-    yield _Step(root, args, (op,))
+def _indices(mask):
+    """Yield a node set in topological order."""
+    while mask:
+        bit = mask & -mask
+        yield bit.bit_length() - 1
+        mask ^= bit
+
+
+def _cuts(nodes, shapes, root, users, dependencies, vectors, constants, layouts, budget):
+    """Enumerate closed groups without assigning registers to losing candidates."""
     last = root
     suffix = ()
-    if op == "sqrt" and nodes[args[0]].op == "mean" and users[args[0]] == {root}:
-        last = args[0]
-        suffix = ("sqrt",)
+    if nodes[root].op == "sqrt":
+        src = nodes[root].args[0]
+        if nodes[src].op == "mean" and users[src] == 1 << root:
+            last = src
+            suffix = ("sqrt",)
     if nodes[last].op == "mean":
         src = nodes[last].args[0]
-        if len(shapes[src]) != 1 or users[src] != {last}:
+        if len(shapes[src]) != 1 or users[src] != 1 << last:
             return
         suffix = ("mean", *suffix)
         last = src
-    if nodes[last].op not in _VECTOR:
+    if not vectors & (1 << last):
         return
+
+    # These masks are the layout checks in _pack. Always encode the chosen
+    # steps through _pack as a final validation before native execution.
+    shape = shapes[last]
+    same = layouts[shape]
+    allowed = same
+    if len(shape) == 2:
+        allowed |= layouts.get((shape[1],), 0) | layouts.get((1, shape[1]), 0)
     seen = set()
-    todo = [frozenset((last,))]
+    todo = [(1 << last, dependencies[last])]
     while todo:
-        group = todo.pop()
+        group, frontier = todo.pop()
         if group in seen:
             continue
         seen.add(group)
         budget[0] -= 1
         if budget[0] < 0:
             raise _SearchLimit
-        packed = _pack(nodes, shapes, group, len(suffix))
-        if packed:
-            leaves, code, coeff = packed
-            # A folded full() avoids its own launch even for a single vector op.
-            if len(group) + len(suffix) + len(coeff) > 1 + bool(suffix):
-                ops = tuple(nodes[i].op for i in sorted(group)) + suffix
-                yield _Step(root, leaves, ops, code, coeff, len(suffix))
-        if len(group) == 8:
+        size = group.bit_count()
+        arrays = frontier & ~constants
+        coeffs = (frontier & constants).bit_count()
+        if (
+            arrays & same
+            and not arrays & ~allowed
+            and arrays.bit_count() <= 3
+            and coeffs <= 3
+            and size + len(suffix) + coeffs > 1 + bool(suffix)
+        ):
+            yield group, arrays, suffix, coeffs, bool(arrays & ~same), last
+        if size == 8:
             continue
-        # An intermediate cut can exceed three inputs even when the completed
-        # group fits. Do not prune it until all internal edges are considered.
-        frontier = {a for i in group for a in nodes[i].args if a not in group}
-        for i in sorted(frontier):
-            if nodes[i].op in _VECTOR and users[i] <= group:
-                todo.append(group | {i})
+        # Expanding a producer removes one leaf. Its dependencies might
+        # already belong to the group. Shared values cannot be duplicated.
+        for i in _indices(frontier & vectors):
+            if not users[i] & ~group:
+                expanded = group | (1 << i)
+                todo.append((expanded, (frontier | dependencies[i]) & ~expanded))
 
 
 class _SearchLimit(Exception):
     """Bound compile time on unusually wide expression DAGs."""
 
 
-def _graph_schedule(graph, shapes):
-    """Minimize estimated total time over a bounded DAG of pending outputs."""
+class _Choices(NamedTuple):
+    # Edges store (predecessor state, candidate index, cost feature index)
+    # in tie-breaking order. Candidates only retain node masks and suffixes.
+    transitions: tuple
+    candidates: tuple
+    features: tuple
+
+    def choose(self, graph, shapes):
+        # Boundaries with identical cost features share a single dot product.
+        # Recompute every cost for the new physical dimensions.
+        costs = []
+        for idx, broadcast, arity, op_count, exps, reduce, constants, op in self.features:
+            if op == "full":
+                cost = _fusion_cost.predict("eager", (1, 0, 0, 0, 0, 0, 0)) / 2
+            elif op is not None:
+                cost = (
+                    _fusion_cost.eager_cost(shapes[idx], broadcast, arity, (op, op), reduce, 0) / 2
+                )
+            else:
+                cost = _fusion_cost.fused_cost(
+                    shapes[idx], broadcast, arity, op_count, exps, reduce, constants
+                )
+            costs.append(cost)
+
+        # Evaluate the saved dependencies in topological order. Only keep a
+        # backpointer per state. Break equal cost by length, then visit order.
+        totals = [0.0]
+        lengths = [0]
+        winners = [None]
+        for edges in self.transitions:
+            best = math.inf
+            count = math.inf
+            winner = None
+            for edge in edges:
+                prefix, _, price = edge
+                total = totals[prefix] + costs[price]
+                if total < best or (total == best and lengths[prefix] < count):
+                    best, count, winner = total, lengths[prefix], edge
+            totals.append(best)
+            lengths.append(count + 1)
+            winners.append(winner)
+
+        steps = []
+        state = len(self.transitions)
+        while state:
+            state, candidate, _ = winners[state]
+            root, group, suffix = self.candidates[candidate]
+            if not group:
+                op, args, _ = graph.nodes[root]
+                steps.append(_Step(root, args, (op,)))
+                continue
+            members = tuple(_indices(group))
+            ops = tuple(graph.nodes[i].op for i in members) + suffix
+            reduction = len(suffix)
+            packed = _pack(graph.nodes, shapes, set(members), reduction)
+            if packed is None:
+                raise ValueError("Incompatible vector group")
+            leaves, code, coeff = packed
+            steps.append(_Step(root, leaves, ops, code, coeff, reduction))
+        return tuple(reversed(steps)) if any(s.program for s in steps) else ()
+
+
+def _graph_template(graph, shapes):
+    """Build the search space once per layout. No costs or concrete sizes are cached."""
     nodes = graph.nodes
-    users = [set() for _ in nodes]
-    for i, node in enumerate(nodes):
-        for a in node.args:
-            users[a].add(i)
+    users = [0] * len(nodes)
+    dependencies = [0] * len(nodes)
+    layouts = {}
+    vectors = constants = exponentials = 0
+    for i, (op, args, _) in enumerate(nodes):
+        bit = 1 << i
+        for a in args:
+            users[a] |= bit
+            dependencies[i] |= 1 << a
+        if op in _VECTOR:
+            vectors |= bit
+        elif op == "full":
+            constants |= bit
+        if op == "exp":
+            exponentials |= bit
+        layouts[shapes[i]] = layouts.get(shapes[i], 0) | bit
 
     budget = [2048]
+    # Bits below graph.arity are arguments and never need computation.
+    internal = -1 << graph.arity
+    candidates = []
+    features = {}
+    # Shapes in one equality class stay equal for every cache hit.
+    representatives = [layouts[s].bit_length() - 1 for s in shapes]
+    choices = {}
+    states = {0: 0}
+    transitions = []
 
-    def estimate(step):
-        if not step.program:
-            # Amortize eager setup over a pair, not once per node. A full()
-            # constant is materialized only if a consumer needs it as an array.
-            op = step.ops[0]
-            if op == "full":
-                return _fusion_cost.predict("eager", (1, 0, 0, 0, 0, 0, 0)) / 2
-            shape = shapes[step.inputs[0]] if op == "mean" else shapes[step.output]
-            broadcast = any(shapes[i] != shape for i in step.inputs)
-            return (
-                _fusion_cost.vector_costs(
-                    shape, broadcast, len(step.inputs), (op, op), int(op == "mean")
-                )[0]
-                / 2
-            )
-        shape = shapes[step.inputs[0]]
-        broadcast = any(shapes[i] != shape for i in step.inputs[1:])
-        return _fusion_cost.vector_costs(
-            shape, broadcast, len(step.inputs), step.ops, step.reduce, len(step.constants)
-        )[1]
-
-    @functools.cache
     def options(root):
-        return tuple((s, estimate(s)) for s in _cuts(nodes, shapes, users, root, budget))
+        node = nodes[root]
+        idx = node.args[0] if node.op == "mean" else root
+        broadcast = any(shapes[i] != shapes[idx] for i in node.args)
+        # Amortize eager launch overhead over a pair as in the previous search.
+        key = (
+            representatives[idx],
+            broadcast,
+            len(node.args),
+            2,
+            0,
+            int(node.op == "mean"),
+            0,
+            node.op,
+        )
+        result = [
+            (
+                dependencies[root] & internal,
+                len(candidates),
+                features.setdefault(key, len(features)),
+            )
+        ]
+        candidates.append((root, 0, ()))
+        for group, arrays, suffix, coeffs, repeat, last in _cuts(
+            nodes, shapes, root, users, dependencies, vectors, constants, layouts, budget
+        ):
+            key = (
+                representatives[last],
+                repeat,
+                arrays.bit_count(),
+                group.bit_count() + len(suffix),
+                (group & exponentials).bit_count(),
+                len(suffix),
+                coeffs,
+                None,
+            )
+            result.append(
+                (arrays & internal, len(candidates), features.setdefault(key, len(features)))
+            )
+            candidates.append((root, group, suffix))
+        return result
 
-    @functools.cache
-    def solve(pending):
-        if not pending:
-            return 0.0, ()
-        # The largest node is topologically last. Other consumers of a shared
-        # input are always solved before that input, so it is paid for once.
-        root = max(pending)
-        rest = pending - {root}
-        best = math.inf, ()
-        for step, cost in options(root):
+    def visit(pending):
+        # The highest pending bit is topologically last. All consumers of a
+        # shared producer are processed before its materialization is charged.
+        root = pending.bit_length() - 1
+        rest = pending ^ (1 << root)
+        if root not in choices:
+            choices[root] = options(root)
+        edges = []
+        for inputs, candidate, price in choices[root]:
             budget[0] -= 1
             if budget[0] < 0:
                 raise _SearchLimit
-            required = rest.union(i for i in step.inputs if i >= graph.arity)
-            prefix_cost, prefix = solve(required)
-            total = prefix_cost + cost
-            if (total, len(prefix) + 1) < (best[0], len(best[1])):
-                best = total, (*prefix, step)
-        return best
+            required = rest | inputs
+            if required not in states:
+                visit(required)
+            edges.append((states[required], candidate, price))
+        transitions.append(tuple(edges))
+        states[pending] = len(transitions)
 
     try:
-        _, chosen = solve(frozenset((len(nodes) - 1,)))
-        return chosen if any(s.program for s in chosen) else ()
+        visit(1 << (len(nodes) - 1))
+        return _Choices(tuple(transitions), tuple(candidates), tuple(features))
     finally:
-        options.cache_clear()
-        solve.cache_clear()
+        # Release the recursive closure and its search scratch immediately.
+        visit = None
 
 
-def _schedule(graph, inputs, stable=False, cost=False):
-    """Grow groups backwards from consumers. Materialize shared producers exactly once."""
+def _layout_key(shapes):
+    """Keep singleton axes, ranks and equality on each right-aligned axis."""
+    axes = [{1: 1} for _ in range(max(map(len, shapes)))]
+    key = []
+    for shape in shapes:
+        dims = []
+        for axis, size in enumerate(shape, start=-len(shape)):
+            classes = axes[axis]
+            dims.append(classes.setdefault(size, len(classes) + 1))
+        key.append(tuple(dims))
+    return tuple(key)
+
+
+def _template_cache(graph):
+    # The outer cache still specializes on exact input shapes. This inner
+    # cache only stores legal partitions for this one captured function.
+    @functools.lru_cache(maxsize=8)
+    def template(layouts):
+        return _vector_template(graph, layouts)
+
+    return template
+
+
+def _schedule(graph, inputs, stable=False, cost=False, templates=None):
+    """Check exact-shape rules before consulting any reusable vector template."""
     nodes = graph.nodes
     offset = _column_pattern(graph)
     if stable and offset is not None and len(inputs[0]) == 2 and hasattr(_core, "_split_workspace"):
@@ -430,6 +580,48 @@ def _schedule(graph, inputs, stable=False, cost=False):
     if any(n.op in ("std", "unit") or (n.op == "mean" and n.attr) for n in nodes):
         return ()
     shapes = _shapes(graph, inputs)
+    if cost and len(nodes) <= 48:
+        # Infer the concrete shapes before the template lookup to recheck
+        # broadcasting and size bounds. Column tiling never uses this cache.
+        plan = (
+            templates(_layout_key(shapes))
+            if templates is not None
+            else _vector_template(graph, shapes)
+        )
+        if isinstance(plan, _Choices):
+            return plan.choose(graph, shapes)
+        steps = plan
+    else:
+        steps = _greedy(graph, shapes)
+    if cost and len(steps) == 1 and steps[0].program:
+        # A complete group can be compared to eager without a partition search.
+        step = steps[0]
+        layout = shapes[step.inputs[0]]
+        broadcast = any(shapes[i] != layout for i in step.inputs[1:])
+        choice = _fusion_cost.vector_choice(
+            layout, broadcast, len(step.inputs), step.ops, step.reduce, len(step.constants)
+        )
+        if choice == "eager":
+            return ()
+    return tuple(steps) if any(step.program for step in steps) else ()
+
+
+def _vector_template(graph, shapes):
+    # A complete vector program cannot take four inputs or more than
+    # eight instructions plus an optional sqrt after a reduction.
+    greedy = None
+    if graph.arity <= 3 and sum(n.op in _VECTOR for n in graph.nodes) <= 9:
+        greedy = _greedy(graph, shapes)
+        if len(greedy) <= 1:
+            return greedy
+    try:
+        return _graph_template(graph, shapes)
+    except _SearchLimit:
+        return greedy if greedy is not None else _greedy(graph, shapes)
+
+
+def _greedy(graph, shapes):
+    nodes = graph.nodes
     users = Counter(a for node in nodes for a in node.args)
     steps = []
     emitted = set(range(graph.arity))
@@ -485,22 +677,7 @@ def _schedule(graph, inputs, stable=False, cost=False):
         emitted.add(root)
 
     visit(len(nodes) - 1)
-    if cost and len(steps) == 1 and steps[0].program:
-        # A complete group can be compared to eager without a partition search.
-        step = steps[0]
-        layout = shapes[step.inputs[0]]
-        broadcast = any(shapes[i] != layout for i in step.inputs[1:])
-        choice = _fusion_cost.vector_choice(
-            layout, broadcast, len(step.inputs), step.ops, step.reduce, len(step.constants)
-        )
-        if choice == "eager":
-            return ()
-    elif cost and 1 < len(steps) and len(nodes) <= 48:
-        try:
-            return _graph_schedule(graph, shapes)
-        except _SearchLimit:
-            pass  # Keep the validated greedy plan if the search is too wide.
-    return tuple(steps) if any(step.program for step in steps) else ()
+    return tuple(steps)
 
 
 def _execute(graph, steps, inputs):
@@ -554,10 +731,12 @@ def compile(fn):
     counters = {"fused": 0, "fallback": 0}
     latest = ()
 
+    templates = _template_cache(graph)
+
     @functools.lru_cache(maxsize=64)
     def plan(shapes):
         try:
-            return _schedule(graph, shapes, stable=stable, cost=cost)
+            return _schedule(graph, shapes, stable=stable, cost=cost, templates=templates)
         except ValueError:
             return ()
 
@@ -639,4 +818,5 @@ def compile(fn):
     run.fusion_info = counters.copy
     run.fusion_plan = describe
     run.cache_info = plan.cache_info
+    run.template_cache_info = templates.cache_info
     return run
