@@ -16,6 +16,7 @@
 
 #include <asnumpy/utils/npu_array.hpp>
 #include <acl/acl.h>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <pybind11/numpy.h>
@@ -28,6 +29,8 @@
 
 extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t);
+extern "C" int AsNumpyLaunchMatrixMean(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
+                                       uint64_t, uint64_t, float, float, float, uint32_t, float);
 extern "C" bool AsNumpyColumnLayout(uint32_t, uint32_t);
 extern "C" int AsNumpyOrderedNormalize(void*, void*, uint32_t, uint32_t, float);
 extern "C" int AsNumpyColumnNormalize(void*, void*, uint32_t, uint32_t, float);
@@ -71,12 +74,19 @@ py::object Finish(int rc, NPUArray&& result) {
 
 // Each instruction names an opcode and two already-initialized registers.
 // Validate the entire program here even when bypassing the Python graph planner.
-py::object RunProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
-                      const std::vector<uint16_t>& instructions, std::vector<float> scalars, uint32_t reduce) {
+py::object DispatchProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
+                           const std::vector<uint16_t>& instructions, std::vector<float> scalars, uint32_t reduce,
+                           std::optional<float> matrixScale) {
     if (instructions.empty() || instructions.size() > 8 || scalars.size() > 3 || reduce > 2 ||
-        (reduce && x.shape.size() != 1) || !SupportsArray(x) || !SupportsArray(a) || !SupportsArray(b) ||
-        !Broadcastable(x, a) || !Broadcastable(x, b) || !Is910B()) {
+        (!matrixScale && reduce && x.shape.size() != 1) || !SupportsArray(x) || !SupportsArray(a) ||
+        !SupportsArray(b) || !Broadcastable(x, a) || !Broadcastable(x, b) || !Is910B()) {
         return py::none();
+    }
+    if (matrixScale) {
+        const auto last = instructions.back() & 15u;
+        if (reduce > 1 || !std::isfinite(*matrixScale) || x.shape.size() != 2 || x.shape != a.shape ||
+            x.shape != b.shape || x.shape[0] > 65536 || x.shape[1] > 2048 || (last != 4 && last != 5))
+            return py::none();
     }
     uint64_t words[2] = {};
     uint32_t mask = 0;
@@ -93,6 +103,17 @@ py::object RunProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
         words[i / 4] |= static_cast<uint64_t>(ins) << (16 * (i % 4));
     }
     scalars.resize(3);
+    if (matrixScale) {
+        NPUArray result(std::vector<int64_t>{1, 1}, ACL_FLOAT);
+        NPUArray parts(std::vector<int64_t>{32 * 8}, ACL_FLOAT);
+        if (!SupportsArray(result) || !SupportsArray(parts))
+            return py::none();
+        const int rc =
+            AsNumpyLaunchMatrixMean(x.device_address(), a.device_address(), b.device_address(), result.device_address(),
+                                    parts.device_address(), x.shape[0], x.shape[1], mask, instructions.size(), words[0],
+                                    words[1], scalars[0], scalars[1], scalars[2], reduce, *matrixScale);
+        return Finish(rc, std::move(result));
+    }
     const uint32_t repeat = (x.shape != a.shape ? 1u : 0u) | (x.shape != b.shape ? 2u : 0u);
     const auto n = static_cast<uint32_t>(x.tensorSize);
     const auto width = repeat ? static_cast<uint32_t>(x.shape.back()) : n;
@@ -111,6 +132,17 @@ py::object RunProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
                              reduce ? parts->device_address() : nullptr, n, width, repeat, mask, instructions.size(),
                              words[0], words[1], scalars[0], scalars[1], scalars[2], reduce);
     return Finish(rc, std::move(result));
+}
+
+py::object RunProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
+                      const std::vector<uint16_t>& instructions, std::vector<float> scalars, uint32_t reduce) {
+    return DispatchProgram(x, a, b, instructions, std::move(scalars), reduce, std::nullopt);
+}
+
+py::object MatrixMeanProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
+                             const std::vector<uint16_t>& instructions, std::vector<float> scalars, uint32_t root,
+                             float scale) {
+    return DispatchProgram(x, a, b, instructions, std::move(scalars), root, scale);
 }
 
 py::object ColumnNormalize(const NPUArray& x, float offset) {
@@ -187,5 +219,6 @@ void bind_fusion(pybind11::module_& module) {
     module.def("_column_layout", &AsNumpyColumnLayout);
     module.def("_fused_pair", &FusedPair);
     module.def("_fusion_program", &RunProgram);
+    module.def("_matrix_mean_program", &MatrixMeanProgram);
     module.def("_fusion_supported", [](const NPUArray& x) { return SupportsArray(x) && Is910B(); });
 }

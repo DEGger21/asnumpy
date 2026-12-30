@@ -186,9 +186,32 @@ def test_ordered_host_layout(ordered):
 
 def test_short_matrix_reduction_cost(monkeypatch):
     monkeypatch.setenv("ASNUMPY_910_COST", "1")
-    x = ap.ndarray.from_numpy(np.arange(77, dtype="f").reshape(7, 11))
-    y = ap.ndarray.from_numpy(np.ones((7, 11), dtype="f"))
+    host = np.arange(77, dtype="f").reshape(7, 11)
+    x = ap.ndarray.from_numpy(host)
+    y = ap.ndarray.from_numpy(np.ones_like(host))
     run = ap.compile(_nested_mean)
-    np.testing.assert_array_equal(run(x, y).to_numpy(), _nested_mean(x, y).to_numpy())
-    assert not run.fusion_plan()
-    assert not run.cache_info().misses and not run.template_cache_info().misses
+    # Eager mean rounds the reciprocal before multiplying. Use the
+    # original NumPy expression as the exact oracle for this fixture.
+    expected = np.square(host - 1).mean(1, keepdims=True).mean(0, keepdims=True)
+    actual = run(x, y).to_numpy()
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(actual, _nested_mean(x, y).to_numpy(), rtol=1e-7, atol=0)
+    assert [s["kind"] for s in run.fusion_plan()] == ["matrix_mean"]
+    assert run.fusion_plan()[0]["axes"] == (1, 0)
+    assert run.cache_info().misses == 1 and not run.template_cache_info().misses
+
+
+@pytest.mark.parametrize("rows", [511, 512, 513, 2047, 2048, 2049, 8193])
+@pytest.mark.parametrize("cols", [2, 3, 4, 5, 6, 7, 8, 9])
+def test_ordered_compact_dma_tails(ordered, rows, cols):
+    rng = np.random.default_rng(710)
+    x = rng.normal(size=(rows, cols)).astype("f")
+    x[:, 0] += np.float32(10000)
+    x[rows // 2, -1] = np.nan
+    device = ap.ndarray.from_numpy(x)
+    for fn, offset in ((_standard, 1), (_zscore, 0)):
+        run = ap.compile(fn)
+        out = run(device).to_numpy()
+        assert run.fusion_plan()[0]["kind"] == "numpy_fp32_column"
+        np.testing.assert_allclose(out, _reference(x, offset), rtol=5e-5, atol=5e-6, equal_nan=True)
+    np.testing.assert_array_equal(device.to_numpy().view("u4"), x.view("u4"))

@@ -279,8 +279,8 @@ def _capture_code(code, filename):
             names[name] = _lower(stmt.value, names, nodes)
         root = _lower(body[-1].value, names, nodes)
         graph = tuple(nodes)
-        # Keep the row mean as an eager barrier only in a nested 2-D mean.
-        # The vector ABI does not reduce rows or discard dimensions.
+        # Accept a row mean only inside a nested 2-D mean. Other axes
+        # and dropped dimensions are outside the matrix program ABI.
         for i, n in enumerate(graph):
             if n.op == "mean" and n.attr == _ROW_MEAN:
                 if i == root or any(
@@ -308,6 +308,7 @@ class _Step(NamedTuple):
     column_offset: int | None = None
     tiling: tuple = ()
     numpy_fp32: bool = False
+    matrix_scale: float | None = None
 
 
 def _shapes(graph, inputs):
@@ -663,23 +664,72 @@ def _template_cache(graph):
     return template
 
 
-def _keep_eager(graph):
+def _matrix_mean_step(graph, inputs):
+    """Recognize a bounded map, two ordered means and an optional epilogue."""
     nodes = graph.nodes
-    # Two separate matrix means remain eager. On the 910, saving just
-    # one vector dispatch ahead of these barriers did not pay for routing.
-    return (
-        len(nodes) == graph.arity + 4
-        and nodes[-2].op == "mean"
-        and nodes[-2].attr == _ROW_MEAN
-        and all(n.op in _VECTOR for n in nodes[graph.arity : -2])
-    )
+    if graph.arity > 3 or len(inputs[0]) != 2 or not hasattr(_core, "_matrix_mean_program"):
+        return None
+    rows, cols = inputs[0]
+    # Wider rows use one reduction per iteration. Beyond 16K rows
+    # the calibrated cost of serial iterations outweighs saved launches.
+    limit = 65536 if cols <= 64 else 16384
+    if not (1 <= rows <= limit and 1 <= cols <= 2048) or any(
+        shape != inputs[0] for shape in inputs[1:]
+    ):
+        return None
+    outer = nodes[-1]
+    scale = 1.0
+    if outer.op == "sqrt":
+        outer = nodes[outer.args[0]]
+    elif outer.op == "multiply":
+        outer, factor = (nodes[i] for i in outer.args)
+        if outer.op == "full":
+            outer, factor = factor, outer
+        if factor.op != "full" or factor.attr[0] != (1, 1):
+            return None
+        scale = float.fromhex(factor.attr[1])
+    if outer.op != "mean" or outer.attr:
+        return None
+    inner = nodes[outer.args[0]]
+    if inner.op != "mean" or inner.attr != _ROW_MEAN:
+        return None
+    # Restrict reassociation to nonnegative row elements. Signed sums can
+    # lose all significant bits when partial row sums cancel.
+    src = inner.args[0]
+    if nodes[src].op not in ("absolute", "square"):
+        return None
+    group = []
+    for i in range(graph.arity, src + 1):
+        if nodes[i].op == "full":
+            continue
+        if nodes[i].op not in _VECTOR:
+            return None
+        group.append(i)
+    shapes = _shapes(graph, inputs)
+    packed = _pack(nodes, shapes, group, 0)
+    if packed is None:
+        return None
+    arrays, code, coeff = packed
+    ops = tuple(n.op for n in nodes[graph.arity :] if n.op != "full")
+    return _Step(len(nodes) - 1, arrays, ops, code, coeff, matrix_scale=scale)
 
 
 def _schedule(graph, inputs, stable=False, cost=False, templates=None, numpy_fp32=False):
     """Check exact-shape rules before consulting any reusable vector template."""
-    if cost and _keep_eager(graph):
-        return ()
     nodes = graph.nodes
+    if cost and nodes[-1].op in ("mean", "sqrt", "multiply"):
+        step = _matrix_mean_step(graph, inputs)
+        if step is not None:
+            return (step,)
+        # Retain the original eager decision when two standalone means
+        # would otherwise cancel the benefit of a two-operation prefix.
+        if (
+            len(nodes) == graph.arity + 4
+            and nodes[-2].op == "mean"
+            and nodes[-2].attr == _ROW_MEAN
+            and all(n.op in _VECTOR for n in nodes[graph.arity : -2])
+        ):
+            return ()
     offset = _column_pattern(graph)
     if numpy_fp32 and offset is not None:
         # A single contiguous column uses a different NumPy reduction order.
@@ -866,7 +916,19 @@ def _execute(graph, steps, inputs):
     values = list(inputs) + [None] * (len(graph.nodes) - len(inputs))
     for step in steps:
         args = tuple(values[i] for i in step.inputs)
-        if step.column_offset is not None:
+        if step.matrix_scale is not None:
+            arrays = args + (args[0],) * (3 - len(args))
+            raw = _core._matrix_mean_program(
+                *arrays,
+                step.program,
+                step.constants,
+                int(step.ops[-1] == "sqrt"),
+                step.matrix_scale,
+            )
+            if raw is None:
+                raise RuntimeError("device rejected a scheduled matrix mean")
+            value = ndarray(raw)
+        elif step.column_offset is not None:
             if step.numpy_fp32:
                 raw = _core._ordered_normalize(args[0], step.column_offset)
             elif step.tiling:
@@ -912,8 +974,6 @@ def compile(fn):
     cost = os.environ.get("ASNUMPY_910_COST") == "1"
     numpy_fp32 = os.environ.get("ASNUMPY_910_NUMPY_FP32") == "1"
     graph = _capture(fn)
-    if graph and cost and _keep_eager(graph):
-        graph = None
     code = getattr(fn, "__code__", None)
     ops = {node.op for node in graph.nodes if node.op not in ("arg", "unit")} if graph else set()
     counters = {"fused": 0, "fallback": 0}
@@ -994,7 +1054,9 @@ def compile(fn):
     def describe():
         result = []
         for s in latest:
-            if s.numpy_fp32:
+            if s.matrix_scale is not None:
+                kind = "matrix_mean"
+            elif s.numpy_fp32:
                 kind = "numpy_fp32_column"
             elif s.tiling:
                 kind = "split_normalize" if s.tiling[2] > 1 else "stable_column"
@@ -1003,6 +1065,8 @@ def compile(fn):
             else:
                 kind = "map_reduce" if s.reduce else "vector" if s.program else "eager"
             item = {"output": s.output, "inputs": s.inputs, "ops": s.ops, "kind": kind}
+            if s.matrix_scale is not None:
+                item.update(axes=(1, 0), keepdims=True)
             if s.tiling:
                 item.update(tile=s.tiling[:2], partials=s.tiling[2])
             if s.ops == ("mean",) and graph.nodes[s.output].attr == _ROW_MEAN:

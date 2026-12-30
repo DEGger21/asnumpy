@@ -73,7 +73,7 @@ if(ASNUMPY_ENABLE_FUSION)
             OUTPUT "${obj}"
             COMMAND "${BISHENG_EXECUTABLE}" -x asc --npu-arch=dav-2201 -O2 -fPIC
                     -c "${src}" -o "${obj}"
-            DEPENDS "${src}"
+            DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/csrc/fusion/mean_scaling.hpp"
             VERBATIM)
         set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
         target_sources(_core PRIVATE "${obj}")
