@@ -43,6 +43,7 @@ _OPS = dict(
         strict=True,
     )
 )
+_UPLOAD = ndarray.from_numpy
 _BINARY = {ast.Add: "add", ast.Sub: "subtract", ast.Mult: "multiply", ast.Div: "divide"}
 
 
@@ -285,6 +286,117 @@ def _prefer_columns(shape):
     return len(shape) == 2 and hasattr(_core, "_column_layout") and _core._column_layout(*shape)
 
 
+def _cuts(nodes, shapes, users, root, budget):
+    """Enumerate consumer-closed tiles. An external user forces materialization."""
+    op, args, _ = nodes[root]
+    yield _Step(root, args, (op,))
+    last = root
+    suffix = ()
+    if op == "sqrt" and nodes[args[0]].op == "mean" and users[args[0]] == {root}:
+        last = args[0]
+        suffix = ("sqrt",)
+    if nodes[last].op == "mean":
+        src = nodes[last].args[0]
+        if len(shapes[src]) != 1 or users[src] != {last}:
+            return
+        suffix = ("mean", *suffix)
+        last = src
+    if nodes[last].op not in _VECTOR:
+        return
+    seen = set()
+    todo = [frozenset((last,))]
+    while todo:
+        group = todo.pop()
+        if group in seen:
+            continue
+        seen.add(group)
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _SearchLimit
+        packed = _pack(nodes, shapes, group, len(suffix))
+        if packed:
+            leaves, code, coeff = packed
+            # A folded full() avoids its own launch even for a single vector op.
+            if len(group) + len(suffix) + len(coeff) > 1 + bool(suffix):
+                ops = tuple(nodes[i].op for i in sorted(group)) + suffix
+                yield _Step(root, leaves, ops, code, coeff, len(suffix))
+        if len(group) == 8:
+            continue
+        # An intermediate cut can exceed three inputs even when the completed
+        # group fits. Do not prune it until all internal edges are considered.
+        frontier = {a for i in group for a in nodes[i].args if a not in group}
+        for i in sorted(frontier):
+            if nodes[i].op in _VECTOR and users[i] <= group:
+                todo.append(group | {i})
+
+
+class _SearchLimit(Exception):
+    """Bound compile time on unusually wide expression DAGs."""
+
+
+def _graph_schedule(graph, shapes):
+    """Minimize estimated total time over a bounded DAG of pending outputs."""
+    nodes = graph.nodes
+    users = [set() for _ in nodes]
+    for i, node in enumerate(nodes):
+        for a in node.args:
+            users[a].add(i)
+
+    budget = [2048]
+
+    def estimate(step):
+        if not step.program:
+            # Amortize eager setup over a pair, not once per node. A full()
+            # constant is materialized only if a consumer needs it as an array.
+            op = step.ops[0]
+            if op == "full":
+                return _fusion_cost.predict("eager", (1, 0, 0, 0, 0, 0, 0)) / 2
+            shape = shapes[step.inputs[0]] if op == "mean" else shapes[step.output]
+            broadcast = any(shapes[i] != shape for i in step.inputs)
+            return (
+                _fusion_cost.vector_costs(
+                    shape, broadcast, len(step.inputs), (op, op), int(op == "mean")
+                )[0]
+                / 2
+            )
+        shape = shapes[step.inputs[0]]
+        broadcast = any(shapes[i] != shape for i in step.inputs[1:])
+        return _fusion_cost.vector_costs(
+            shape, broadcast, len(step.inputs), step.ops, step.reduce, len(step.constants)
+        )[1]
+
+    @functools.cache
+    def options(root):
+        return tuple((s, estimate(s)) for s in _cuts(nodes, shapes, users, root, budget))
+
+    @functools.cache
+    def solve(pending):
+        if not pending:
+            return 0.0, ()
+        # The largest node is topologically last. Other consumers of a shared
+        # input are always solved before that input, so it is paid for once.
+        root = max(pending)
+        rest = pending - {root}
+        best = math.inf, ()
+        for step, cost in options(root):
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise _SearchLimit
+            required = rest.union(i for i in step.inputs if i >= graph.arity)
+            prefix_cost, prefix = solve(required)
+            total = prefix_cost + cost
+            if (total, len(prefix) + 1) < (best[0], len(best[1])):
+                best = total, (*prefix, step)
+        return best
+
+    try:
+        _, chosen = solve(frozenset((len(nodes) - 1,)))
+        return chosen if any(s.program for s in chosen) else ()
+    finally:
+        options.cache_clear()
+        solve.cache_clear()
+
+
 def _schedule(graph, inputs, stable=False, cost=False):
     """Grow groups backwards from consumers. Materialize shared producers exactly once."""
     nodes = graph.nodes
@@ -374,16 +486,20 @@ def _schedule(graph, inputs, stable=False, cost=False):
 
     visit(len(nodes) - 1)
     if cost and len(steps) == 1 and steps[0].program:
-        # Estimate only whole groups. Preserve the existing partition when
-        # producers are shared between several groups.
+        # A complete group can be compared to eager without a partition search.
         step = steps[0]
         layout = shapes[step.inputs[0]]
         broadcast = any(shapes[i] != layout for i in step.inputs[1:])
         choice = _fusion_cost.vector_choice(
-            layout, broadcast, len(step.inputs), step.ops, step.reduce
+            layout, broadcast, len(step.inputs), step.ops, step.reduce, len(step.constants)
         )
         if choice == "eager":
             return ()
+    elif cost and 1 < len(steps) and len(nodes) <= 48:
+        try:
+            return _graph_schedule(graph, shapes)
+        except _SearchLimit:
+            pass  # Keep the validated greedy plan if the search is too wide.
     return tuple(steps) if any(step.program for step in steps) else ()
 
 
@@ -476,6 +592,23 @@ def compile(fn):
         if graph and not kwargs and hasattr(_core, "_fused_pair") and compatible(args):
             steps = plan(tuple(v.shape for v in args))
             if steps:
+                single = steps[0]
+                if (
+                    graph.upload
+                    and single.tiling
+                    and single.tiling[2] == 1
+                    and type(args[0]) is np.ndarray
+                    and ndarray.from_numpy == _UPLOAD
+                    and hasattr(_core, "_normalize_host_tile")
+                ):
+                    raw = _core._normalize_host_tile(
+                        args[0], single.column_offset, *single.tiling[:2]
+                    )
+                    if raw is not None:
+                        result = ndarray(raw)
+                        latest = steps
+                        counters["fused"] += 1
+                        return result
                 if graph.upload:
                     args = tuple(
                         ndarray.from_numpy(v) if type(v) is np.ndarray else v for v in args

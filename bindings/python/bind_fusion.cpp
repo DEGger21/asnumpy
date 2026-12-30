@@ -18,6 +18,7 @@
 #include <acl/acl.h>
 #include <cstdint>
 #include <optional>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <stdexcept>
@@ -145,6 +146,17 @@ py::object SplitNormalize(const NPUArray& x, float offset, uint32_t height, uint
     return Finish(rc, std::move(result));
 }
 
+// Keep the upload and the single-tile dispatch in one binding. The ordinary
+// upload handles negative strides and non-contiguous host buffers as usual.
+py::object NormalizeHostTile(const py::array& x, float offset, uint32_t height, uint32_t width) {
+    if (x.ndim() != 2 || x.shape(0) < 2 || x.shape(0) > 512 || x.shape(1) < 1 || x.shape(1) > 4096 ||
+        !x.dtype().is(py::dtype::of<float>()) || (offset != 0.0f && offset != 1.0f) ||
+        AsNumpyNormWorkspace(x.shape(0), x.shape(1), height, width) != 1 || !Is910B()) {
+        return py::none();
+    }
+    return SplitNormalize(NPUArray::FromNumpy(x), offset, height, width);
+}
+
 py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, uint32_t mode) {
     if (mode > 1)
         return py::none();
@@ -154,6 +166,8 @@ py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, ui
 } // namespace
 
 void bind_fusion(pybind11::module_& module) {
+    module.def("_normalize_host_tile", &NormalizeHostTile, py::arg("x").noconvert(), py::arg("offset"),
+               py::arg("height"), py::arg("width"));
     module.def("_split_normalize", &SplitNormalize);
     module.def("_split_workspace", &AsNumpyNormWorkspace);
     module.def("_column_normalize", &ColumnNormalize);
