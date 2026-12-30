@@ -1,4 +1,4 @@
-# NumPilot migration and AsNumpy fusion on Ascend 910B
+# NumPilot migration and AsNumpy fusion on Ascend 910
 
 NumPilot translates NumPy source into an AsNumpy function. The first two
 examples here illustrate single-kernel execution. The current compiler also
@@ -8,7 +8,7 @@ See [the scientific benchmark and design notes](scientific-fusion.md).
 ## Reproduce the experiment
 
 Use a Python 3.10 environment with the usual [build prerequisites](developer_guide.md),
-a 910B and an initialized CANN environment. The tested setup used a 910B3,
+a 910 and an initialized CANN environment. The tested setup used a 910,
 CANN 9.2.1, Python 3.10.12 and NumPy 2.2.6. Start in the AsNumpy checkout.
 
 ```bash
@@ -62,6 +62,90 @@ support `out`, complex inputs or masked reductions.
 A vector group accepts up to three nonempty, dense, 32-byte-aligned FP32
 arrays of at most 2²⁸ elements. Matrix inputs can reuse last-axis vectors.
 Unsupported functions remain eager. Device errors propagate without replay.
+
+## Opt-in graph routing on Ascend 910
+
+Build with `ASNUMPY_ENABLE_FUSION=ON`. Set the two experimental switches
+before decorating a function or calling `ap.compile`. They default to off.
+
+```python
+import os
+
+import asnumpy as ap
+
+os.environ["ASNUMPY_910_STABLE"] = "1"
+os.environ["ASNUMPY_910_COST"] = "1"
+
+
+@ap.compile
+def standardize(x):
+    center = ap.mean(x, axis=0, keepdims=True)
+    return (x - center) / (ap.std(x, axis=0, keepdims=True) + 1)
+```
+
+Pass an AsNumpy array to `standardize`. Use `standardize.fusion_plan()`
+after the call to inspect the executed steps and `standardize.cache_info()`
+to inspect the per-function shape cache. An empty plan indicates eager
+execution. Ordinary functions without the decorator retain their behavior.
+
+* Stable normalization supports aligned dense two-dimensional FP32 inputs
+  with 2–65536 rows and 1–4096 columns, population standard deviation on
+  axis 0 and an optional unit offset. It recognizes the equivalent two-pass
+  NumPilot expansion. One-tile execution uses the resident input to center
+  each column. Larger inputs produce partial statistics, merge them using
+  actual tile lengths, and apply the result on the same stream. The new
+  reduction order can change FP32 rounding. A constant column still yields
+  NaNs without an offset. Values near the FP32 limits may overflow.
+* Cost selection compares tile layouts and calibrated vector costs on the
+  910. It can leave part of a graph eager. The search works backward from
+  the output and keeps shared producers outside a group unless it contains
+  all consumers. It uses a 48-node limit and a combined budget of 2048
+  candidate expansions and transitions. Larger searches retain greedy
+  grouping. The first call for a new shape pays planning overhead.
+* Single-group broadcast calibration used 252 synthetic expression/shape
+  pairs. The trained parameters describe the 910, including width-dependent
+  transfer costs. Recheck them when hardware or runtime versions change.
+
+### Real-world replay
+
+Use the audited NumPilot-scientific checkout providing
+`numpilot.closed_program` and the original realworld-v2 archive. The [routing
+benchmark](../examples/benchmark_fusion_routing.py) checks archive, source
+and migration digests before running the trusted drivers. The corpus is
+external. The benchmark runs the installed compiler against eager AsNumpy
+and validates both outputs with NumPy.
+
+```bash
+export PYTHONPATH="/path/to/NumPilot-scientific:${PYTHONPATH:-}"
+ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
+  python examples/benchmark_fusion_routing.py /path/to/numpilot-benchmark-realworld-v2.zip \
+  --warmup 10 --rounds 30 --output routing.json
+```
+
+On the test 910 with CANN 9.2.1, all 53 input groups across 12 programs
+passed in three processes. These include 12 original drivers and 41
+resized inputs. The paired research run also loaded the previous compiler
+with its own weights on the same native build. It lowered per-call log
+verbosity for all paths and rotated execution order. The times below
+are medians of three process medians, in microseconds, including uploads,
+dispatch, synchronization and result download. Warm timings exclude the
+first call, compilation, migration and dataset construction.
+
+| Program | Shape | Previous planner | New planner |
+| --- | --- | ---: | ---: |
+| R0562 | 4 × 4 | 170.68 | 155.28 |
+| R0174 | 8 × 8 | 488.52 | 311.45 |
+| R0221 | 16384 × 4 | 1850.19 | 773.67 |
+| R0463 | 1048576 | 2317.61 | 2461.92 |
+
+Of 27 previously multi-step groups, 19 ran faster after warmup. The
+median first call in this subset rose from 1.02 to 4.35 ms. Across all
+53 groups, the median previous/new time ratio was 1.003. In separate
+full-build comparisons, 8 of 9 small shapes improved and 512 × 128 was
+4.2% slower. For near-constant columns, all 756 stress cases passed
+against a float64 reference computed from rounded FP32 inputs. In 220
+cases the result differed from NumPy FP32 beyond the same tolerance
+(`rtol=5e-5`, `atol=5e-6`, matching NaNs accepted).
 
 ## Historical pair-only measurement at commit `2f78bee`
 
