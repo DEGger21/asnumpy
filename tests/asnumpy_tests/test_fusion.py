@@ -14,6 +14,8 @@
 # limitations under the License.
 # *****************************************************************************
 
+import os
+
 import numpy as np
 import pytest
 
@@ -245,7 +247,10 @@ def test_shared_subexpressions_and_partition(fn):
     np.testing.assert_allclose(run(x).to_numpy(), fn(x).to_numpy(), rtol=5e-6, atol=1e-6)
     if hasattr(_core, "_fusion_program"):
         groups = run.fusion_plan()
-        assert len(groups) >= 2
+        if fn is _normalized and os.getenv("ASNUMPY_910_STABLE") == "1":
+            assert [g["kind"] for g in groups] == ["stable_column"]
+        else:
+            assert len(groups) >= 2
         assert all(len(g["ops"]) <= 8 for g in groups)
         if fn is _normalized:
             assert sum(g["ops"].count("mean") for g in groups) == 2
@@ -295,11 +300,19 @@ def test_column_normalization(fn, shape):
         arg = ap.ndarray.from_numpy(host)
         expected = fn(arg).to_numpy()
         actual = run(arg)
-        np.testing.assert_array_equal(actual.to_numpy(), expected)
+        stable = hasattr(_core, "_split_normalize") and os.getenv("ASNUMPY_910_STABLE") == "1"
+        if stable:
+            x64 = host.astype("d")
+            with np.errstate(invalid="ignore"):
+                reference = (x64 - x64.mean(axis=0)) / (x64.std(axis=0) + int(fn is not _zscore))
+            np.testing.assert_allclose(actual.to_numpy(), reference, rtol=5e-5, atol=5e-6)
+        else:
+            np.testing.assert_array_equal(actual.to_numpy(), expected)
         np.testing.assert_array_equal(arg.to_numpy(), host)
         assert actual.shape == host.shape and actual.dtype == host.dtype
         if hasattr(_core, "_column_normalize"):
-            assert [s["kind"] for s in run.fusion_plan()] == ["column_normalize"]
+            kind = "stable_column" if stable else "column_normalize"
+            assert [s["kind"] for s in run.fusion_plan()] == [kind]
     if hasattr(_core, "_column_normalize"):
         assert run.cache_info().hits == 2
 
@@ -317,5 +330,12 @@ def test_column_rejections_and_cost():
     fn = ap.compile(_normalized)
     for shape, count in [((4096, 256), 5), ((16384, 4), 0), ((20480, 16), 0), ((256, 256), 1)]:
         arg = ap.ndarray.from_numpy(_inputs(shape)[0])
-        np.testing.assert_array_equal(fn(arg).to_numpy(), _normalized(arg).to_numpy())
-        assert len(fn.fusion_plan()) == count
+        if os.getenv("ASNUMPY_910_STABLE") == "1":
+            d = arg.to_numpy().astype("d")
+            reference = (d - d.mean(0)) / (d.std(0) + 1)
+            np.testing.assert_allclose(fn(arg).to_numpy(), reference, rtol=5e-5, atol=5e-6)
+            kind = "split_normalize" if shape[0] > 512 else "stable_column"
+            assert [s["kind"] for s in fn.fusion_plan()] == [kind]
+        else:
+            np.testing.assert_array_equal(fn(arg).to_numpy(), _normalized(arg).to_numpy())
+            assert len(fn.fusion_plan()) == count

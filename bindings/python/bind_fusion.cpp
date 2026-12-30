@@ -29,6 +29,8 @@ extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t);
 extern "C" bool AsNumpyColumnLayout(uint32_t, uint32_t);
 extern "C" int AsNumpyColumnNormalize(void*, void*, uint32_t, uint32_t, float);
+extern "C" uint32_t AsNumpyNormWorkspace(uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int AsNumpySplitNormalize(void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
 namespace {
 bool SupportsArray(const NPUArray& x) {
     constexpr int64_t maxElements = 1LL << 28;
@@ -120,6 +122,29 @@ py::object ColumnNormalize(const NPUArray& x, float offset) {
     return Finish(rc, std::move(result));
 }
 
+py::object SplitNormalize(const NPUArray& x, float offset, uint32_t height, uint32_t width) {
+    if (!SupportsArray(x) || x.shape.size() != 2 || (offset != 0.0f && offset != 1.0f) || !Is910B())
+        return py::none();
+    const auto rows = static_cast<uint32_t>(x.shape[0]);
+    const auto cols = static_cast<uint32_t>(x.shape[1]);
+    const auto space = AsNumpyNormWorkspace(rows, cols, height, width);
+    if (!space)
+        return py::none();
+    NPUArray result(x.shape, ACL_FLOAT);
+    if (!SupportsArray(result))
+        return py::none();
+    std::optional<NPUArray> scratch;
+    if (space > 1) {
+        scratch.emplace(std::vector<int64_t>{space}, ACL_FLOAT);
+        if (!SupportsArray(*scratch))
+            return py::none();
+    }
+    const int rc =
+        AsNumpySplitNormalize(x.device_address(), result.device_address(),
+                              scratch ? scratch->device_address() : nullptr, space, rows, cols, height, width, offset);
+    return Finish(rc, std::move(result));
+}
+
 py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, uint32_t mode) {
     if (mode > 1)
         return py::none();
@@ -129,6 +154,8 @@ py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, ui
 } // namespace
 
 void bind_fusion(pybind11::module_& module) {
+    module.def("_split_normalize", &SplitNormalize);
+    module.def("_split_workspace", &AsNumpyNormWorkspace);
     module.def("_column_normalize", &ColumnNormalize);
     module.def("_column_layout", &AsNumpyColumnLayout);
     module.def("_fused_pair", &FusedPair);

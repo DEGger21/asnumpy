@@ -19,6 +19,7 @@ import builtins
 import functools
 import inspect
 import math
+import os
 import textwrap
 from collections import Counter
 from typing import NamedTuple
@@ -27,7 +28,7 @@ import numpy as np
 
 import asnumpy as ap
 
-from . import _core
+from . import _core, _fusion_cost
 from .array import full
 from .math import absolute, add, divide, exp, multiply, negative, sqrt, square, subtract
 from .statistics import mean, std
@@ -198,6 +199,7 @@ class _Step(NamedTuple):
     constants: tuple = ()
     reduce: int = 0
     column_offset: int | None = None
+    tiling: tuple = ()
 
 
 def _shapes(graph, inputs):
@@ -283,10 +285,26 @@ def _prefer_columns(shape):
     return len(shape) == 2 and hasattr(_core, "_column_layout") and _core._column_layout(*shape)
 
 
-def _schedule(graph, inputs):
+def _schedule(graph, inputs, stable=False, cost=False):
     """Grow groups backwards from consumers. Materialize shared producers exactly once."""
     nodes = graph.nodes
     offset = _column_pattern(graph)
+    if stable and offset is not None and len(inputs[0]) == 2 and hasattr(_core, "_split_workspace"):
+        r, c = inputs[0]
+        if not (2 <= r <= 65536 and 1 <= c <= 4096):
+            return ()
+        if cost:
+            choice = _fusion_cost.select_tile(r, c)
+            if choice is None:
+                return ()
+            _, h, w = choice
+        else:
+            h, w = (512, 8) if r <= 512 else (256, 64)
+        if not _core._split_workspace(r, c, h, w):
+            return ()
+        ops = tuple(n.op for n in nodes[1:] if n.op not in ("unit", "full"))
+        tile = (h, w, (r + h - 1) // h)
+        return (_Step(len(nodes) - 1, (0,), ops, column_offset=offset, tiling=tile),)
     if offset is not None and _prefer_columns(inputs[0]):
         ops = tuple(n.op for n in nodes[1:] if n.op not in ("unit", "full"))
         return (_Step(len(nodes) - 1, (0,), ops, column_offset=offset),)
@@ -355,6 +373,17 @@ def _schedule(graph, inputs):
         emitted.add(root)
 
     visit(len(nodes) - 1)
+    if cost and len(steps) == 1 and steps[0].program:
+        # Estimate only whole groups. Preserve the existing partition when
+        # producers are shared between several groups.
+        step = steps[0]
+        layout = shapes[step.inputs[0]]
+        broadcast = any(shapes[i] != layout for i in step.inputs[1:])
+        choice = _fusion_cost.vector_choice(
+            layout, broadcast, len(step.inputs), step.ops, step.reduce
+        )
+        if choice == "eager":
+            return ()
     return tuple(steps) if any(step.program for step in steps) else ()
 
 
@@ -363,7 +392,10 @@ def _execute(graph, steps, inputs):
     for step in steps:
         args = tuple(values[i] for i in step.inputs)
         if step.column_offset is not None:
-            raw = _core._column_normalize(args[0], step.column_offset)
+            if step.tiling:
+                raw = _core._split_normalize(args[0], step.column_offset, *step.tiling[:2])
+            else:
+                raw = _core._column_normalize(args[0], step.column_offset)
             if raw is None:
                 raise RuntimeError("device rejected a scheduled column reduction")
             value = ndarray(raw)
@@ -396,6 +428,10 @@ def compile(fn):
     """
     if not callable(fn):
         raise TypeError("compile expects a function")
+    # Freeze policy at the compiler boundary. The default retains legacy
+    # FP32 behavior; the experiment explicitly opts in to stable centering.
+    stable = os.environ.get("ASNUMPY_910_STABLE") == "1"
+    cost = os.environ.get("ASNUMPY_910_COST") == "1"
     graph = _capture(fn)
     code = getattr(fn, "__code__", None)
     ops = {node.op for node in graph.nodes if node.op not in ("arg", "unit")} if graph else set()
@@ -405,7 +441,7 @@ def compile(fn):
     @functools.lru_cache(maxsize=64)
     def plan(shapes):
         try:
-            return _schedule(graph, shapes)
+            return _schedule(graph, shapes, stable=stable, cost=cost)
         except ValueError:
             return ()
 
@@ -453,21 +489,19 @@ def compile(fn):
         return fn(*args, **kwargs)
 
     def describe():
-        return [
-            {
-                "output": s.output,
-                "inputs": s.inputs,
-                "ops": s.ops,
-                "kind": "column_normalize"
-                if s.column_offset is not None
-                else "map_reduce"
-                if s.reduce
-                else "vector"
-                if s.program
-                else "eager",
-            }
-            for s in latest
-        ]
+        result = []
+        for s in latest:
+            if s.tiling:
+                kind = "split_normalize" if s.tiling[2] > 1 else "stable_column"
+            elif s.column_offset is not None:
+                kind = "column_normalize"
+            else:
+                kind = "map_reduce" if s.reduce else "vector" if s.program else "eager"
+            item = {"output": s.output, "inputs": s.inputs, "ops": s.ops, "kind": kind}
+            if s.tiling:
+                item.update(tile=s.tiling[:2], partials=s.tiling[2])
+            result.append(item)
+        return result
 
     run.fusion_info = counters.copy
     run.fusion_plan = describe
