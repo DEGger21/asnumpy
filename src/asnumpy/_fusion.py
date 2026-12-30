@@ -18,6 +18,7 @@ import ast
 import builtins
 import functools
 import inspect
+import linecache
 import math
 import os
 import textwrap
@@ -44,6 +45,7 @@ _OPS = dict(
     )
 )
 _UPLOAD = ndarray.from_numpy
+_ROW_MEAN = (True, 1)
 _BINARY = {ast.Add: "add", ast.Sub: "subtract", ast.Mult: "multiply", ast.Div: "divide"}
 
 
@@ -59,8 +61,84 @@ class _Graph(NamedTuple):
     nodes: tuple
 
 
-def _dump(stmts):
-    return [ast.dump(stmt) for stmt in stmts]
+def _attribute(expr, name, attr):
+    return (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == attr
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == name
+    )
+
+
+def _upload_guard(stmt, name):
+    """Match exactly the NumPilot upload guard without constructing a reference AST."""
+    if not isinstance(stmt, ast.If) or stmt.orelse or len(stmt.body) != 1:
+        return False
+    test = stmt.test
+    assignment = stmt.body[0]
+    if not (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name)
+        and test.func.id == "isinstance"
+        and len(test.args) == 2
+        and not test.keywords
+        and isinstance(test.args[0], ast.Name)
+        and test.args[0].id == name
+        and _attribute(test.args[1], "np", "ndarray")
+        and isinstance(assignment, ast.Assign)
+        and len(assignment.targets) == 1
+        and isinstance(assignment.targets[0], ast.Name)
+        and assignment.targets[0].id == name
+    ):
+        return False
+    call = assignment.value
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "from_numpy"
+        and _attribute(call.func.value, "ap", "ndarray")
+        and len(call.args) == 1
+        and not call.keywords
+        and isinstance(call.args[0], ast.Name)
+        and call.args[0].id == name
+    )
+
+
+def _function_node(code, filename):
+    # NumPilot registers short generated modules with linecache. Skip the
+    # input builder and the inspect/tokenize round trip for top-level defs.
+    source = None
+    if filename.startswith("<") and filename.endswith(">"):
+        lines = linecache.getlines(filename)
+        start = code.co_firstlineno - 1
+        if not 0 <= start < len(lines):
+            raise OSError("source unavailable")
+        if len(lines) - start <= 128 and lines[start].startswith(("def ", "@")):
+            tail = "".join(lines[start:])
+            if len(tail) <= 16384:
+                source = tail
+    if source is None:
+        source = textwrap.dedent(inspect.getsource(code))
+    tree = ast.parse(source)
+    if not tree.body:
+        raise ValueError("empty source")
+    node = tree.body[0]
+    if not isinstance(node, ast.FunctionDef) or node.name != code.co_name:
+        raise ValueError("unexpected source")
+    # Source files and linecache entries can change before the first call.
+    # Recompile the definition without executing decorators or user code.
+    # Dedenting a local function changes its location and nested flag.
+    module = ast.Module(body=[node], type_ignores=[])
+    check = builtins.compile(module, filename, "exec", dont_inherit=True)
+    for candidate in check.co_consts:
+        if inspect.iscode(candidate) and candidate.co_name == code.co_name:
+            if candidate == code.replace(
+                co_firstlineno=candidate.co_firstlineno,
+                co_linetable=candidate.co_linetable,
+                co_flags=candidate.co_flags,
+            ):
+                return node
+    raise ValueError("stale source")
 
 
 def _lower(expr, names, nodes):
@@ -93,7 +171,7 @@ def _lower(expr, names, nodes):
             len(inputs) != 2
             or len(expr.keywords) != 1
             or expr.keywords[0].arg != "dtype"
-            or ast.unparse(expr.keywords[0].value) != "np.float32"
+            or not _attribute(expr.keywords[0].value, "np", "float32")
         ):
             raise ValueError
         shape = ast.literal_eval(inputs[0])
@@ -117,9 +195,13 @@ def _lower(expr, names, nodes):
             raise ValueError
         axis = ast.literal_eval(expr.keywords[0].value)
         keep = len(expr.keywords) == 2 and ast.literal_eval(expr.keywords[1].value)
-        if type(axis) is not int or axis != 0 or type(keep) is not bool:
+        if type(axis) is not int or type(keep) is not bool:
             raise ValueError
-        if not keep:
+        if axis == 1 and op == "mean" and keep:
+            attrs = _ROW_MEAN
+        elif axis != 0:
+            raise ValueError
+        elif not keep:
             attrs = (False,)
     elif (
         op not in _VECTOR
@@ -132,12 +214,30 @@ def _lower(expr, names, nodes):
 
 
 def _capture(fn):
-    if not inspect.isfunction(fn) or fn.__closure__ or hasattr(fn, "__wrapped__"):
+    if (
+        not inspect.isfunction(fn)
+        or fn.__closure__
+        or fn.__code__.co_flags
+        & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR)
+        or hasattr(fn, "__wrapped__")
+        or fn.__defaults__
+        or fn.__kwdefaults__
+        or fn.__name__ != fn.__code__.co_name
+    ):
         return None
+    code = fn.__code__
     try:
-        (node,) = ast.parse(textwrap.dedent(inspect.getsource(fn))).body
-        if not isinstance(node, ast.FunctionDef) or node.name != fn.__name__:
-            return None
+        return _capture_code(code, code.co_filename)
+    except (OSError, TypeError, SyntaxError, ValueError, OverflowError, RecursionError):
+        # Missing or stale source can be restored. Do not cache these failures.
+        return None
+
+
+@functools.lru_cache(maxsize=128)
+def _capture_code(code, filename):
+    """Cache only immutable syntax. Policies, globals and plans stay per wrapper."""
+    node = _function_node(code, filename)
+    try:
         args = node.args
         if (
             args.posonlyargs
@@ -158,11 +258,9 @@ def _capture(fn):
             body = body[1:]
         upload = bool(body and isinstance(body[0], ast.If))
         if upload:
-            guards = "".join(
-                f"if isinstance({n}, np.ndarray):\n    {n} = ap.ndarray.from_numpy({n})\n"
-                for n in names
-            )
-            if _dump(body[:arity]) != _dump(ast.parse(guards).body):
+            if len(body) < arity or not all(
+                _upload_guard(body[i], name) for i, name in enumerate(names)
+            ):
                 return None
             body = body[arity:]
         if not body or not isinstance(body[-1], ast.Return):
@@ -181,6 +279,14 @@ def _capture(fn):
             names[name] = _lower(stmt.value, names, nodes)
         root = _lower(body[-1].value, names, nodes)
         graph = tuple(nodes)
+        # Keep the row mean as an eager barrier only in a nested 2-D mean.
+        # The vector ABI does not reduce rows or discard dimensions.
+        for i, n in enumerate(graph):
+            if n.op == "mean" and n.attr == _ROW_MEAN:
+                if i == root or any(
+                    user != _Node("mean", (i,)) for user in graph if i in user.args
+                ):
+                    return None
         used = {root}
         for i in reversed(range(len(graph))):
             if i in used:
@@ -188,7 +294,7 @@ def _capture(fn):
         if len(used) != len(graph) or len(graph) > 256:
             return None
         return _Graph(arity, upload, graph)
-    except (OSError, TypeError, SyntaxError, ValueError, OverflowError, RecursionError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return None
 
 
@@ -201,6 +307,7 @@ class _Step(NamedTuple):
     reduce: int = 0
     column_offset: int | None = None
     tiling: tuple = ()
+    numpy_fp32: bool = False
 
 
 def _shapes(graph, inputs):
@@ -208,6 +315,10 @@ def _shapes(graph, inputs):
     for op, args, attrs in graph.nodes[graph.arity :]:
         if op == "full":
             shape = attrs[0]
+        elif op == "mean" and attrs == _ROW_MEAN:
+            if len(shapes[args[0]]) != 2:
+                raise ValueError
+            shape = (shapes[args[0]][0], 1)
         elif op == "mean":
             shape = (1, *shapes[args[0]][1:])
         elif len(args) == 1 or shapes[args[0]] == shapes[args[1]]:
@@ -528,12 +639,17 @@ def _layout_key(shapes):
     """Keep singleton axes, ranks and equality on each right-aligned axis."""
     axes = [{1: 1} for _ in range(max(map(len, shapes)))]
     key = []
+    known = {}
     for shape in shapes:
+        if shape in known:
+            key.append(known[shape])
+            continue
         dims = []
         for axis, size in enumerate(shape, start=-len(shape)):
             classes = axes[axis]
             dims.append(classes.setdefault(size, len(classes) + 1))
-        key.append(tuple(dims))
+        known[shape] = tuple(dims)
+        key.append(known[shape])
     return tuple(key)
 
 
@@ -547,10 +663,33 @@ def _template_cache(graph):
     return template
 
 
-def _schedule(graph, inputs, stable=False, cost=False, templates=None):
+def _keep_eager(graph):
+    nodes = graph.nodes
+    # Two separate matrix means remain eager. On the 910, saving just
+    # one vector dispatch ahead of these barriers did not pay for routing.
+    return (
+        len(nodes) == graph.arity + 4
+        and nodes[-2].op == "mean"
+        and nodes[-2].attr == _ROW_MEAN
+        and all(n.op in _VECTOR for n in nodes[graph.arity : -2])
+    )
+
+
+def _schedule(graph, inputs, stable=False, cost=False, templates=None, numpy_fp32=False):
     """Check exact-shape rules before consulting any reusable vector template."""
+    if cost and _keep_eager(graph):
+        return ()
     nodes = graph.nodes
     offset = _column_pattern(graph)
+    if numpy_fp32 and offset is not None:
+        # A single contiguous column uses a different NumPy reduction order.
+        if len(inputs[0]) != 2 or not hasattr(_core, "_ordered_normalize"):
+            return ()
+        r, c = inputs[0]
+        if not (2 <= r <= 65536 and 2 <= c <= 4096):
+            return ()
+        ops = tuple(n.op for n in nodes[1:] if n.op not in ("unit", "full"))
+        return (_Step(len(nodes) - 1, (0,), ops, column_offset=offset, numpy_fp32=True),)
     if stable and offset is not None and len(inputs[0]) == 2 and hasattr(_core, "_split_workspace"):
         r, c = inputs[0]
         if not (2 <= r <= 65536 and 1 <= c <= 4096):
@@ -577,7 +716,7 @@ def _schedule(graph, inputs, stable=False, cost=False, templates=None):
         if 12288 <= rows <= 32768 and cols in (4, 8, 16, 32, 64):
             return ()
     # New syntax must never leak into the original vector planner.
-    if any(n.op in ("std", "unit") or (n.op == "mean" and n.attr) for n in nodes):
+    if any(n.op in ("std", "unit") or (n.op == "mean" and n.attr == (False,)) for n in nodes):
         return ()
     shapes = _shapes(graph, inputs)
     if cost and len(nodes) <= 48:
@@ -606,11 +745,54 @@ def _schedule(graph, inputs, stable=False, cost=False, templates=None):
     return tuple(steps) if any(step.program for step in steps) else ()
 
 
+def _linear_step(graph, shapes):
+    """Pack a single-use chain with optional scalar operands in one pass."""
+    nodes = graph.nodes
+    root = end = len(nodes) - 1
+    if nodes[end].op == "sqrt" and nodes[nodes[end].args[0]].op == "mean":
+        end -= 1
+    if nodes[end].op == "mean":
+        if nodes[end].attr == _ROW_MEAN:
+            return None
+        end -= 1
+    reduction = root - end
+    group = set()
+    previous = None
+    for i in range(graph.arity, end + 1):
+        op, args, _ = nodes[i]
+        if op == "full":
+            continue
+        if op not in _VECTOR or shapes[i] != shapes[end]:
+            return None
+        # Every proper greedy prefix then has just one dense array plus
+        # a subset of the final constants. Only the final cut needs packing.
+        if previous is not None:
+            if previous not in args:
+                return None
+            if len(args) == 2:
+                other = args[1] if args[0] == previous else args[0]
+                if nodes[other].op != "full":
+                    return None
+        group.add(i)
+        previous = i
+    if len(group) + reduction <= 1 + bool(reduction):
+        return None
+    packed = _pack(nodes, shapes, group, reduction)
+    if packed is None:
+        return None
+    leaves, code, coeff = packed
+    ops = tuple(n.op for n in nodes[graph.arity :] if n.op != "full")
+    return _Step(root, leaves, ops, code, coeff, reduction)
+
+
 def _vector_template(graph, shapes):
     # A complete vector program cannot take four inputs or more than
     # eight instructions plus an optional sqrt after a reduction.
     greedy = None
     if graph.arity <= 3 and sum(n.op in _VECTOR for n in graph.nodes) <= 9:
+        step = _linear_step(graph, shapes)
+        if step is not None:
+            return (step,)
         greedy = _greedy(graph, shapes)
         if len(greedy) <= 1:
             return greedy
@@ -685,7 +867,9 @@ def _execute(graph, steps, inputs):
     for step in steps:
         args = tuple(values[i] for i in step.inputs)
         if step.column_offset is not None:
-            if step.tiling:
+            if step.numpy_fp32:
+                raw = _core._ordered_normalize(args[0], step.column_offset)
+            elif step.tiling:
                 raw = _core._split_normalize(args[0], step.column_offset, *step.tiling[:2])
             else:
                 raw = _core._column_normalize(args[0], step.column_offset)
@@ -703,7 +887,8 @@ def _execute(graph, steps, inputs):
                 raise RuntimeError("device rejected a scheduled AsNumpy fusion group")
             value = ndarray(raw)
         elif step.ops == ("mean",):
-            value = mean(*args, axis=0, keepdims=True)
+            axis = 1 if graph.nodes[step.output].attr == _ROW_MEAN else 0
+            value = mean(*args, axis=axis, keepdims=True)
         elif step.ops == ("full",):
             shape, scalar = graph.nodes[step.output].attr
             value = full(shape, float.fromhex(scalar), dtype=np.float32)
@@ -725,7 +910,10 @@ def compile(fn):
     # FP32 behavior; the experiment explicitly opts in to stable centering.
     stable = os.environ.get("ASNUMPY_910_STABLE") == "1"
     cost = os.environ.get("ASNUMPY_910_COST") == "1"
+    numpy_fp32 = os.environ.get("ASNUMPY_910_NUMPY_FP32") == "1"
     graph = _capture(fn)
+    if graph and cost and _keep_eager(graph):
+        graph = None
     code = getattr(fn, "__code__", None)
     ops = {node.op for node in graph.nodes if node.op not in ("arg", "unit")} if graph else set()
     counters = {"fused": 0, "fallback": 0}
@@ -736,7 +924,9 @@ def compile(fn):
     @functools.lru_cache(maxsize=64)
     def plan(shapes):
         try:
-            return _schedule(graph, shapes, stable=stable, cost=cost, templates=templates)
+            return _schedule(
+                graph, shapes, stable=stable, cost=cost, templates=templates, numpy_fp32=numpy_fp32
+            )
         except ValueError:
             return ()
 
@@ -757,6 +947,7 @@ def compile(fn):
             return False
         return all(
             (type(v) is ndarray or (graph.upload and type(v) is np.ndarray))
+            and (not numpy_fp32 or type(v) is not np.ndarray or v.flags.c_contiguous)
             and v.dtype == np.float32
             and v.ndim > 0
             and 0 not in v.shape
@@ -803,7 +994,9 @@ def compile(fn):
     def describe():
         result = []
         for s in latest:
-            if s.tiling:
+            if s.numpy_fp32:
+                kind = "numpy_fp32_column"
+            elif s.tiling:
                 kind = "split_normalize" if s.tiling[2] > 1 else "stable_column"
             elif s.column_offset is not None:
                 kind = "column_normalize"
@@ -812,6 +1005,8 @@ def compile(fn):
             item = {"output": s.output, "inputs": s.inputs, "ops": s.ops, "kind": kind}
             if s.tiling:
                 item.update(tile=s.tiling[:2], partials=s.tiling[2])
+            if s.ops == ("mean",) and graph.nodes[s.output].attr == _ROW_MEAN:
+                item.update(axis=1)
             result.append(item)
         return result
 
