@@ -153,8 +153,53 @@ REVIEWED = {
         "a6074e49d90663801540bc669c85f50680ad169ed4d2784ea99f737e7488dbb6",
         "6ec25305774228c9efb767a1a72395ba35e36d7ec9428b157453b60888cff6e9",
     ),
+    # Tall-matrix controls for clipping, nonlinear maps and maximum reductions.
+    "R0012": (
+        "3efa329de1b4d23edf2f8633748ee8e69fdbb0419bd892b69557ef481fd2368f",
+        "14ec402155247e5ad933d4db4fd01a152cb5c1801b2c2a3a35a19e0254590b5b",
+    ),
+    "R0016": (
+        "4122777037dd26fb8ceeaf79478a511e5768c3621b76d0b67888cbe1d6d490b5",
+        "e51d294958d81fc43484d7fd1df6e31bd80ac5ff40fc3d0636021d058c8c6add",
+    ),
+    "R0020": (
+        "54889ddf0477e1290207438e7c5854f2cdb941168d4dd2ec6fe2e78d8b346c19",
+        "a9a46770e62c5ed6a79a6b5ec3bad0cec6ed2b764797623eb68795ae8045f8c0",
+    ),
+    "R0260": (
+        "481606259527580d5b706a95067189a7816609aaa580045491ac853698478e45",
+        "8fa14bc6130c230f005bf6115d5214a419bd5b9408f298ca415211a692f66f5d",
+    ),
+    "R0266": (
+        "9b7a2bff7bfdfe30890113d77decafd6e70c8bd77573b0d9173185f910f239a6",
+        "de575d03fc34cbdaf7d4fa4f73f002f3c0d1a86ad323072bfb580b8524d3a891",
+    ),
+    "R0436": (
+        "9a3ea0a2eb17aaf4c551fa7350fbe9ed0d2de85b490c4731368f777f78a8a761",
+        "af91d9b0b5139d6fc90047292931b57a08f62a3b730e4341ca85fc12f35eb44e",
+    ),
+    "R0477": (
+        "2d123d1acab0333f429459a8bf2c6faef747348e2c0428056206f104d29e84dd",
+        "8f28aabc50c1c1080139158ecb9e8320a3904811bf9ec8783be5fae360afbfc8",
+    ),
+    "R0481": (
+        "96e2b4c555a6ceb4c8002ee4ec4496fd590ffb28091e19a25b33a690d183ce75",
+        "f35cc82a509c94dea624fa910f5da43753a8641a8836778140d7356dba390bae",
+    ),
 }
-EXTRA = ((512, 128), (2048, 256), (8192, 128), (16384, 4), (3073, 129))
+TALL_CONTROLS = ("R0012", "R0016", "R0020", "R0260", "R0266", "R0436", "R0477", "R0481")
+TALL = (
+    (511, 3),
+    (512, 7),
+    (2047, 2),
+    (2048, 4),
+    (2049, 8),
+    (16385, 16),
+    (32769, 9),
+    (65535, 3),
+    (65536, 2),
+)
+EXTRA = ((512, 128), (2048, 256), (8192, 128), (16384, 4), (3073, 129), *TALL)
 MATRIX_CASES = ("R0174", "R0221", "R0251", "R0384")
 MATRIX_EXTRA = ((64, 8), (3073, 129), (16384, 4))
 MATRIX_LOSSES = ("R0321", "R0408", "R0460", "R0464", "R0468")
@@ -168,6 +213,7 @@ FALLBACK_CONTROLS = (
     "R0497",
     *MATRIX_CONTROLS,
     *VECTOR_CONTROLS,
+    *TALL_CONTROLS,
 )
 # Exercise distinct tail widths as well as a vector tile boundary. Preserve
 # the older shape order and random streams when extending the replay.
@@ -176,13 +222,17 @@ VECTOR_SWEEP = ((2047,), (2048,), (2049,))
 
 
 def _shapes(case):
+    if case in TALL_CONTROLS:
+        return ((2049, 8), (65535, 3), (65536, 2))
+    if case in MATRIX_LOSSES:
+        return ((256, 256), (4096, 256), *MATRIX_SWEEP, *TALL, (65536, 1))
     if case in MATRIX_CASES:
         return ((256, 256), (4096, 256), *MATRIX_EXTRA, *MATRIX_SWEEP)
     if case in MATRIX_CONTROLS:
         return ((256, 256), (4096, 256), MATRIX_SWEEP[0])
     if case in VECTOR_CONTROLS:
         return ((65536,), (1048576,), VECTOR_SWEEP[-1])
-    if case in ("R0272", "R0453", "R0485", *MATRIX_LOSSES):
+    if case in ("R0272", "R0453", "R0485"):
         return ((256, 256), (4096, 256), *MATRIX_SWEEP)
     return ((65536,), (1048576,), *(VECTOR_SWEEP if case in ("R0561", "R0320") else ()))
 
@@ -273,15 +323,22 @@ def data(case, initial):
             if case == "R0492":
                 # Keep exp(-sum(x**2)) away from underflow as the vector grows.
                 values /= np.sqrt(values.size)
+            if case in ("R0012", "R0016") and k:
+                # Keep the lower and upper clipping bounds in order.
+                values = np.abs(values) * (-1 if k == 1 else 1)
             xs.append(values.astype("f"))
-        label = str(np.prod(shape)) if j < 2 else "extra-" + "x".join(map(str, shape))
+        label = (
+            str(np.prod(shape))
+            if j < 2 and case not in TALL_CONTROLS
+            else "extra-" + "x".join(map(str, shape))
+        )
         yield label, xs
 
 
 def compare_outputs(case, out, expected):
     """Compare scalar values only for reviewed keepdims migrations."""
     if expected.ndim == 0:
-        matrix = case in (*MATRIX_LOSSES, "R0209", "R0471", "R0188")
+        matrix = case in (*MATRIX_LOSSES, "R0209", "R0471", "R0188", "R0436", "R0477")
         shape = (1, 1) if matrix else (1,)
         if out.shape != shape or out.dtype != np.float32:
             raise ValueError(f"Unexpected reduction output in {case}: {out.shape} {out.dtype}")

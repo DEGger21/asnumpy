@@ -145,7 +145,8 @@ partition or eager path.
 
 | Columns | Maximum rows selected by cost | Rows per vector tile |
 | ---: | ---: | ---: |
-| 1–32 | 65536 | 64 |
+| 1 | 65536 | 512 from 2048 rows, otherwise 64 |
+| 2–32 | 65536 | 64 |
 | 33–64 | 65536 | 32 |
 | 65–2048 | 16384 | 1 |
 
@@ -162,9 +163,9 @@ when a scale follows the outer mean. The grouping of additions can still
 change rounding. The ordered FP32 policy below applies to column
 normalization only.
 
-The short-row path batches adjacent rows and uses one vector repeat per
-row. Above 64 columns each row uses a separate reduction. A shape sweep
-showed regressions on tall matrices with this layout, so the cost policy
+The general short-row path batches adjacent rows and uses one vector
+repeat per row. Above 64 columns each row uses a separate reduction.
+A shape sweep showed regressions on tall matrices with this layout, so the cost policy
 retains the previous path above 16384 rows.
 
 ### Matching the NumPy FP32 reduction order
@@ -178,8 +179,9 @@ NumPy reduction order. Unsupported sizes and non-C-contiguous host views
 use the eager function. For device inputs the reference is the dense
 matrix after upload.
 
-Each 910 vector core owns a stripe of columns. It accumulates rows in input
-order, carries FP32 sums across tiles and rounds division by the row count
+In the single-kernel path each 910 vector core owns a stripe of columns.
+It accumulates rows in input order, carries FP32 sums across tiles and
+rounds division by the row count
 to nearest even. This avoids a one-ULP error in the mean that can dominate
 a centered, nearly constant column. The kernel sets one vector mask per
 tile and keeps the dependency barrier between successive rows. For 2–7
@@ -191,6 +193,53 @@ It can be slower and can reproduce FP32 cancellation or overflow. For a
 more accurate statistical estimate, use `ASNUMPY_910_STABLE=1` with the
 FP32 compatibility switch off. Neither mode promises bitwise equality.
 
+
+### Tall matrices and ordered reductions
+
+The original NumPy source and the migrated AsNumpy function retain their
+syntax. The compiler checks exact shapes before choosing a reduction.
+The existing runtime guards for layout, dtype and device support apply
+on every invocation.
+
+```mermaid
+flowchart TD
+    A["Captured function and exact input shapes"] --> B{"Eligible reduction?"}
+    B -->|"Two means with cost selection"| C{"Tall and narrower than one DMA block?"}
+    C -->|Yes| D["Packed rows and local gather or single-column sum"]
+    C -->|No| E["General row means"]
+    D --> F["Finish mean across cores and apply epilogue"]
+    E --> F
+    B -->|"Ordered FP32 normalization"| G{"Enough rows for parallel columns?"}
+    G -->|Yes| H["One statistics core per column"]
+    H --> I["Apply mean and scale in parallel row tiles"]
+    G -->|No| J["Single kernel with vector stripes"]
+    B -->|Other| K["Existing stable, vector or eager path"]
+```
+
+The 910 calibration compared two candidate schedules on 100 normalization
+shapes and 50 matrix loss shapes. The thresholds below are conservative
+breakpoints for this hardware and software combination. Recalibrate after
+runtime or hardware changes. A compact DMA block contains eight FP32
+elements. For a single column there is no inner scaling or gather cost.
+For 2–7 columns, packing pays for the gather table on longer inputs.
+
+| Operation | Columns | Minimum rows | Schedule |
+| --- | ---: | ---: | --- |
+| Nested means | 1 | 2048 | Read up to 512 values contiguously and reduce the tile |
+| Nested means | 2–7 | 8192 | Evaluate the prefix on 64 packed rows, then gather locally |
+| Ordered normalization | 2–7 | 4096 | Compute one column per core, then apply by row |
+| Ordered normalization | 8–32 | 2048 | Compute one column per core, then apply by row |
+
+The two-kernel normalization path requires both `ASNUMPY_910_COST=1` and
+`ASNUMPY_910_NUMPY_FP32=1`. The `numpy_fp32_column` plan reports
+`parallel_columns=True` when it selects this path. Each statistics core
+reads contiguous tiles and accumulates a single column in row order,
+including across tile boundaries. The second pass uses the rounded mean
+before squaring deviations. Each core writes its mean and denominator in a
+private 32-byte slot. The next kernel consumes these slots in stream
+order and distributes independent 512-row tiles over up to 32 cores.
+This trades extra reads for fewer vector barriers. The 32-column limit
+bounds the replicated reads and keeps all statistics cores in one wave.
 
 ### Reuse across input shapes
 
@@ -240,7 +289,77 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
-### Matrix reduction measurements on Ascend 910
+### Paired measurements on Ascend 910
+
+The replay now includes 43 programs and 263 inputs per precision policy.
+All 172 previous inputs retained their source, migration, input digests
+and output contracts. The five matrix losses add ten shapes each, and
+R0562 adds nine. The eight new programs exercise fallback on clipping,
+nonlinear functions and maximum reductions, with four inputs each.
+In each policy 184 inputs used fusion and 79 exercised fallback. Counts
+include 43 original drivers and 220 inputs generated at other scales.
+
+All cases passed the NumPy value checks at `rtol=5e-5` and `atol=5e-6`.
+Of these, 137 matched the original shape and dtype. The remaining 126
+used the reviewed scalar conventions described below. In 22 cases the
+driver converted its result to Python `float`. The paired measurements
+use the same migrations, with cost selection and ordered FP32 enabled.
+
+Separate processes loaded the native builds at `0dbe5a4` and this revision
+on the same device. Both used the CPU affinity range reported for that
+device. For 97 inputs across the six affected programs, calls alternated
+between builds with four warmups and 18 timed calls per input. A second
+run reversed process startup order and alternated eight blocks of ten
+timed calls after a warmup block, discarding the first additional call
+in each block. Each time includes host input upload, dispatch, execution,
+synchronization and download. Capture, planning and process startup were
+outside the timed region. Ratios are medians of per-input speedups.
+
+| Real inputs | Count | Alternating calls | Alternating blocks |
+| --- | ---: | ---: | ---: |
+| Packed matrix means | 15 | 1.29× | 1.47× |
+| Parallel ordered columns | 6 | 1.54× | 1.80× |
+| All changed schedules | 21 | 1.41× | 1.54× |
+| Unchanged schedules | 76 | 1.00× | 1.01× |
+
+Of the 21 inputs routed to new kernels, 20 improved with alternating
+calls and all 21 improved with alternating blocks. R0562 at 2049 × 8
+took 343 to 346 µs in the first run and 289 to 271 µs in the second.
+Of the 76 unchanged schedules, 18 took over 5% longer in the first run
+and 15 in the second. Two exceeded that threshold in both runs, R0562
+at 4096 × 256 and R0468 at 31 × 17. A further 160 calls per build and
+input did not reproduce those slowdowns. Keep the original results
+when assessing host-side timing variability.
+
+For a separate sweep the inputs were already on the device. The times
+below are medians in microseconds including synchronization and download.
+Mean absolute error used 20 timed calls, and normalization used 16.
+All 24 synthetic cases routed to packed rows and all 22 shapes routed
+to parallel ordered columns were faster in this comparison.
+
+| Operation | Shape | `0dbe5a4` | Current |
+| --- | ---: | ---: | ---: |
+| Mean absolute error | 65536 × 1 | 489.00 | 322.61 |
+| Mean absolute error | 65535 × 3 | 565.71 | 454.63 |
+| Ordered normalization | 65536 × 2 | 2619.91 | 1456.57 |
+| Ordered normalization | 32769 × 9 | 3103.66 | 994.17 |
+
+The eager times for the two mean absolute error shapes were 711.48 and
+721.57 µs in the same run. Across 396 ordered comparisons the builds
+agreed bitwise on finite results, NaN positions and infinity signs.
+All 312 additional boundary cases passed. Each precision policy passed
+756 checks against its own reference. In a separate current-build test,
+65536 × 2 took 461 µs in stable mode and 1288 µs with the ordered policy.
+The latter preserves the sequential FP32 behavior even when cancellation
+makes it less accurate than the stable result.
+
+Among 74 synthetic inputs on the original schedule, six took over 5%
+longer in both the sweep and the first follow-up. In a further 160 calls,
+two still exceeded that threshold. Mean absolute error at 64 × 17 took
+171 to 184 µs and at 255 × 127 took 173 to 184 µs. These shapes use the
+unchanged general kernel. The cause of the remaining variation is open.
+
+### Historical matrix reduction measurements at `0dbe5a4`
 
 With stable normalization and cost selection enabled, 125 of 172 inputs
 used fusion, up from 107 at `29c7d29`. The remaining 47 were fallback
@@ -258,7 +377,7 @@ and fourteen warm calls. Pure planning uses ten fresh-cache probes on the
 planning cost to compare. The figures below are medians in microseconds
 within process, across processes and then across inputs.
 
-| Measurement | Inputs | Previous | Current |
+| Measurement | Inputs | `29c7d29` | `0dbe5a4` |
 | --- | ---: | ---: | ---: |
 | Planning with empty caches | 12 | 302.13 | 44.62 |
 | First invocation after compilation | 30 | 866.96 | 390.53 |
@@ -287,7 +406,7 @@ plans due to the height limit. Their median ratio of previous to current
 time was 0.964, with mean absolute error at 65536 × 129 taking 464 to
 530 µs. These shapes remain candidates for further tuning.
 
-### Ordered FP32 column normalization on Ascend 910
+### Historical ordered normalization measurements at `0dbe5a4`
 
 Separate processes ran the previous and current native builds in
 alternating order, with four warmups and 16 timed calls per mode. Across
@@ -295,7 +414,7 @@ alternating order, with four warmups and 16 timed calls per mode. Across
 and infinity signs agreed. The following medians in microseconds include
 synchronization and download, with inputs already on the device.
 
-| Shape | `29c7d29` | Current |
+| Shape | `29c7d29` | `0dbe5a4` |
 | --- | ---: | ---: |
 | 16384 × 4 | 1680.92 | 813.48 |
 | 65535 × 3 | 6916.60 | 2819.34 |
@@ -303,7 +422,7 @@ synchronization and download, with inputs already on the device.
 | 65536 × 8 | 3233.78 | 2977.72 |
 
 Ordered reduction still costs more than stable centering. In a separate
-comparison on the current build, 65536 × 2 took 2465 µs in ordered mode
+comparison at `0dbe5a4`, 65536 × 2 took 2465 µs in ordered mode
 and 465 µs in stable mode. On 756 inputs, each mode matched its own
 reference within tolerance. The NumPy FP32 and FP64 references differed
 beyond that tolerance on 220 inputs.
