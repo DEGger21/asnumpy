@@ -215,3 +215,51 @@ def test_ordered_compact_dma_tails(ordered, rows, cols):
         assert run.fusion_plan()[0]["kind"] == "numpy_fp32_column"
         np.testing.assert_allclose(out, _reference(x, offset), rtol=5e-5, atol=5e-6, equal_nan=True)
     np.testing.assert_array_equal(device.to_numpy().view("u4"), x.view("u4"))
+
+
+@pytest.mark.parametrize(
+    "rows,cols,parallel",
+    [
+        (4095, 2, False),
+        (4096, 2, True),
+        (4097, 7, True),
+        (2047, 8, False),
+        (2048, 8, True),
+        (2051, 9, True),
+        (4099, 17, True),
+        (8193, 31, True),
+        (65535, 3, True),
+        (65536, 32, True),
+        (4096, 33, False),
+    ],
+)
+def test_ordered_schedule_preserves_row_order(ordered, monkeypatch, rows, cols, parallel):
+    host = np.random.default_rng(812).normal(size=(rows, cols)).astype("f")
+    host[:, 0] = 0.0
+    host[:4, 0] = (2**26, 1, -(2**26), 1)
+    host[:, 1] = np.float32(10000) + np.float32(0.01) * host[:, 1]
+    if cols > 2:
+        host[-1, -1] = np.inf
+    device = ap.ndarray.from_numpy(host)
+    for fn, offset in ((_standard, 1), (_zscore, 0)):
+        monkeypatch.setenv("ASNUMPY_910_COST", "1")
+        auto = ap.compile(fn)
+        monkeypatch.setenv("ASNUMPY_910_COST", "0")
+        baseline = ap.compile(fn)
+        ref = baseline(device).to_numpy()
+        actual = auto(device).to_numpy()
+        assert auto.fusion_plan()[0].get("parallel_columns", False) is parallel
+        assert not baseline.fusion_plan()[0].get("parallel_columns")
+        np.testing.assert_allclose(
+            actual, _reference(host, offset), rtol=5e-5, atol=5e-6, equal_nan=True
+        )
+        np.testing.assert_array_equal(np.isnan(actual), np.isnan(ref))
+        valid = ~np.isnan(ref)
+        np.testing.assert_array_equal(actual[valid].view("u4"), ref[valid].view("u4"))
+    np.testing.assert_array_equal(device.to_numpy().view("u4"), host.view("u4"))
+
+
+def test_ordered_parallel_width_guard(ordered):
+    x = ap.ndarray.from_numpy(np.ones((4096, 33), dtype="f"))
+    assert _core._ordered_normalize(x, 1, True) is None
+    assert _core._ordered_normalize(x, 1) is not None

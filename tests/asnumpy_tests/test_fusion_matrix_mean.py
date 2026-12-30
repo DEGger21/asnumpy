@@ -267,3 +267,42 @@ def test_scale_after_correctly_rounded_means(shape):
     out = run(ap.ndarray.from_numpy(x), ap.ndarray.from_numpy(y))
     _check(run, out, ref)
     np.testing.assert_array_equal(out.to_numpy(), ref)
+
+
+@pytest.mark.parametrize("fn", [_mae, _relative_rms, _percentage])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2047, 1),
+        (2048, 1),
+        (2049, 1),
+        (65536, 1),
+        (8191, 3),
+        (8192, 2),
+        (8193, 5),
+        (16387, 6),
+        (32769, 4),
+        (65535, 3),
+        (65536, 7),
+        (8193, 8),
+    ],
+)
+def test_tall_matrix_mean_tails(fn, shape):
+    rng = np.random.default_rng(810)
+    x, y = (rng.uniform(0.25, 1, shape).astype("f") for _ in range(2))
+    # The final row may occupy only part of a DMA block and must contribute.
+    y[-1, -1] = np.float32(128)
+    a, b = ap.ndarray.from_numpy(x), ap.ndarray.from_numpy(y)
+    run = ap.compile(fn)
+    _check(run, run(a, b), _reference(fn, x, y))
+    np.testing.assert_array_equal(a.to_numpy(), x)
+    np.testing.assert_array_equal(b.to_numpy(), y)
+
+
+@pytest.mark.parametrize("cols", [1, 3, 7])
+def test_tall_matrix_nonfinite_last_element(cols):
+    x = np.zeros((8193, cols), dtype="f")
+    y = np.zeros_like(x)
+    x[-1, -1] = np.nan
+    run = ap.compile(_mae)
+    _check(run, run(ap.ndarray.from_numpy(x), ap.ndarray.from_numpy(y)), _reference(_mae, x, y))

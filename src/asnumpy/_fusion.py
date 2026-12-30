@@ -309,6 +309,7 @@ class _Step(NamedTuple):
     tiling: tuple = ()
     numpy_fp32: bool = False
     matrix_scale: float | None = None
+    parallel_columns: bool = False
 
 
 def _shapes(graph, inputs):
@@ -739,7 +740,17 @@ def _schedule(graph, inputs, stable=False, cost=False, templates=None, numpy_fp3
         if not (2 <= r <= 65536 and 2 <= c <= 4096):
             return ()
         ops = tuple(n.op for n in nodes[1:] if n.op not in ("unit", "full"))
-        return (_Step(len(nodes) - 1, (0,), ops, column_offset=offset, numpy_fp32=True),)
+        parallel = cost and _fusion_cost.parallel_columns(r, c)
+        return (
+            _Step(
+                len(nodes) - 1,
+                (0,),
+                ops,
+                column_offset=offset,
+                numpy_fp32=True,
+                parallel_columns=parallel,
+            ),
+        )
     if stable and offset is not None and len(inputs[0]) == 2 and hasattr(_core, "_split_workspace"):
         r, c = inputs[0]
         if not (2 <= r <= 65536 and 1 <= c <= 4096):
@@ -930,7 +941,7 @@ def _execute(graph, steps, inputs):
             value = ndarray(raw)
         elif step.column_offset is not None:
             if step.numpy_fp32:
-                raw = _core._ordered_normalize(args[0], step.column_offset)
+                raw = _core._ordered_normalize(args[0], step.column_offset, step.parallel_columns)
             elif step.tiling:
                 raw = _core._split_normalize(args[0], step.column_offset, *step.tiling[:2])
             else:
@@ -1067,6 +1078,8 @@ def compile(fn):
             item = {"output": s.output, "inputs": s.inputs, "ops": s.ops, "kind": kind}
             if s.matrix_scale is not None:
                 item.update(axes=(1, 0), keepdims=True)
+            if s.parallel_columns:
+                item["parallel_columns"] = True
             if s.tiling:
                 item.update(tile=s.tiling[:2], partials=s.tiling[2])
             if s.ops == ("mean",) and graph.nodes[s.output].attr == _ROW_MEAN:

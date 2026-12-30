@@ -32,7 +32,7 @@ extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t,
 extern "C" int AsNumpyLaunchMatrixMean(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
                                        uint64_t, uint64_t, float, float, float, uint32_t, float);
 extern "C" bool AsNumpyColumnLayout(uint32_t, uint32_t);
-extern "C" int AsNumpyOrderedNormalize(void*, void*, uint32_t, uint32_t, float);
+extern "C" int AsNumpyOrderedNormalize(void*, void*, void*, uint32_t, uint32_t, float);
 extern "C" int AsNumpyColumnNormalize(void*, void*, uint32_t, uint32_t, float);
 extern "C" uint32_t AsNumpyNormWorkspace(uint32_t, uint32_t, uint32_t, uint32_t);
 extern "C" int AsNumpySplitNormalize(void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float);
@@ -156,14 +156,21 @@ py::object ColumnNormalize(const NPUArray& x, float offset) {
     return Finish(rc, std::move(result));
 }
 
-py::object OrderedNormalize(const NPUArray& x, float offset) {
+py::object OrderedNormalize(const NPUArray& x, float offset, bool parallel) {
     if (!SupportsArray(x) || x.shape.size() != 2 || x.shape[0] < 2 || x.shape[0] > 65536 || x.shape[1] < 2 ||
-        x.shape[1] > 4096 || (offset != 0.0f && offset != 1.0f) || !Is910B())
+        x.shape[1] > 4096 || (parallel && x.shape[1] > 32) || (offset != 0.0f && offset != 1.0f) || !Is910B())
         return py::none();
     NPUArray result(x.shape, ACL_FLOAT);
     if (!SupportsArray(result))
         return py::none();
-    const int rc = AsNumpyOrderedNormalize(x.device_address(), result.device_address(), x.shape[0], x.shape[1], offset);
+    std::optional<NPUArray> stats;
+    if (parallel) {
+        stats.emplace(std::vector<int64_t>{x.shape[1] * 8}, ACL_FLOAT);
+        if (!SupportsArray(*stats))
+            return py::none();
+    }
+    const int rc = AsNumpyOrderedNormalize(x.device_address(), result.device_address(),
+                                           stats ? stats->device_address() : nullptr, x.shape[0], x.shape[1], offset);
     return Finish(rc, std::move(result));
 }
 
@@ -212,7 +219,7 @@ py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, ui
 void bind_fusion(pybind11::module_& module) {
     module.def("_normalize_host_tile", &NormalizeHostTile, py::arg("x").noconvert(), py::arg("offset"),
                py::arg("height"), py::arg("width"));
-    module.def("_ordered_normalize", &OrderedNormalize);
+    module.def("_ordered_normalize", &OrderedNormalize, py::arg("x"), py::arg("offset"), py::arg("parallel") = false);
     module.def("_split_normalize", &SplitNormalize);
     module.def("_split_workspace", &AsNumpyNormWorkspace);
     module.def("_column_normalize", &ColumnNormalize);

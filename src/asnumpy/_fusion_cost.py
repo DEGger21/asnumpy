@@ -11,6 +11,16 @@ def _ceil(n, d):
     return (n + d - 1) // d
 
 
+def parallel_columns(rows, cols):
+    """Choose between a single vector stripe kernel and two ordered kernels."""
+    # One statistics core per column repeats the tile reads. Limit that
+    # traffic to one wave. Below eight columns the existing packed path
+    # is cheaper, so require more rows to pay for a second launch.
+    if not (2 <= cols <= 32 and 2 <= rows <= 65536):
+        return False
+    return rows >= (4096 if cols < 8 else 2048)
+
+
 def candidates(r, c):
     """Prune only UB/merge limits and equivalent last tiles."""
     if not (2 <= r <= 65536 and 1 <= c <= 4096):
