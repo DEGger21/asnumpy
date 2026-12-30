@@ -95,11 +95,83 @@ REVIEWED = {
         "7633a45994c8ad899c73b1ce535eeb70d7066549a1d17167ed9a776b015b076a",
         "eabd34e49818ef22c4f93d7461a932681b5f7c738ecd5ee5a9082f6000f15694",
     ),
+    # Scalar MAE and two-axis reductions with keepdims in the migration.
+    "R0320": (
+        "705fcb7d84c92615b6407c02847b9f006d45bc627f59fcabfc5a83238aa9dd60",
+        "cd5d87940c2283300ea3f2ec3d3ff4f08e447436d926fc01222bd74755117687",
+    ),
+    "R0321": (
+        "618816a4cae7e94e3f066a2f5a83ace57d9c69443a129e33cc80d776794dd1c6",
+        "0b69f1fecef6fc86a003f968fa21bb6525c0eb1b32e6985a0fb2e04ca5d84ca8",
+    ),
+    "R0408": (
+        "a69d3da9dbd767216264f7893e48db5290d131d4823e37191bbd58cac8eaeb76",
+        "d96f32f6f47f89214d33400fb310f7b0f503b83789c439210427288ee3971357",
+    ),
+    "R0460": (
+        "39f4eb5a206697e7ab51e7483b00b48600b4a4bf27d234cfb62aea5063e99f81",
+        "7fc2b286079ab4d99d9c0e3b7f02bdf6e43835023526291ee57516da6a56901d",
+    ),
+    "R0464": (
+        "750696515565b6235c778fa176fb36fed3878754e7eb2d38f568893b47bac913",
+        "fe5b036dd3212074312fbd3220daa9ab8c5ed6040af7064c3d2380c0bbfe9fa1",
+    ),
+    "R0468": (
+        "5c3328f81aa2ecdb34b8bc8d0d74de398d977606602afaa08d39b8aa84a0c4db",
+        "7aa2922eceb986ebd2e1b21d87276d34eff35f336fa157ff6ba99b842e27afd5",
+    ),
+    # Independent controls for unsupported sum, log, sin and max graphs.
+    "R0013": (
+        "8847fdcfe4beddeea0e81412dda27e801fd86fa1355c674485e9efe73a006091",
+        "1da1f12af77fbbc5134108fb002a6bb5d9a851696cd4a937b39030c2914510c3",
+    ),
+    "R0209": (
+        "932fa55a36e9d0b471ee931f4f8587d419ebc046326855088cc4e658c1187a03",
+        "c5dbebb13581ecd0138af5abbcdbf0a2b2a9129c3432fcafe99dfe09934c521b",
+    ),
+    "R0259": (
+        "952a82ef9e648ff25b5e7adbceaec3ebeb3df5c36e0f42d610c57e2b875a56b3",
+        "308ad3ebd324acf04f80732db5402271a7df51ab858e34f78d7dfb9b0cbe8e53",
+    ),
+    "R0458": (
+        "8c211a1546adafdb74fb1c8079d95b2b4971170b8ffc3e531c8cce994f5fca0a",
+        "98ee4849f87f65f97123f50a3135b0696e0053dd0c01eb69a9adceb482100aba",
+    ),
+    "R0476": (
+        "48adac2229b59ad9ce418a495981b98b6fd74ced82a477684a128d540a60d8a8",
+        "425cebd4707f370dd35ab706b19dcd43f99c1976d33dbc9a80a55197f2f8f425",
+    ),
+    "R0471": (
+        "477be66688d7ac4e5ffb1e868a6b588a07b31311a2b2eb731320bee733cb47e8",
+        "dc916b3d1d22ac22f3b7e9b64c80f619d83c91e82a31da9343f7082ba2bfc07c",
+    ),
+    "R0492": (
+        "52dc50cf56314c1c7c5df8d6d9a1252ab50e780cd6cd3d73c4a19cd2b05e2cd9",
+        "d669be62dce547e784fc2f59e13b8d79ce4d8f6fece6cbe56cc60de842708515",
+    ),
+    "R0188": (
+        "a6074e49d90663801540bc669c85f50680ad169ed4d2784ea99f737e7488dbb6",
+        "6ec25305774228c9efb767a1a72395ba35e36d7ec9428b157453b60888cff6e9",
+    ),
 }
 EXTRA = ((512, 128), (2048, 256), (8192, 128), (16384, 4), (3073, 129))
 MATRIX_CASES = ("R0174", "R0221", "R0251", "R0384")
 MATRIX_EXTRA = ((64, 8), (3073, 129), (16384, 4))
-FALLBACK_CONTROLS = ("R0210", "R0454", "R0457", "R0480", "R0497")
+MATRIX_LOSSES = ("R0321", "R0408", "R0460", "R0464", "R0468")
+MATRIX_CONTROLS = ("R0209", "R0458", "R0471", "R0188")
+VECTOR_CONTROLS = ("R0013", "R0259", "R0476", "R0492")
+# The cost policy keeps these two-operation prefixes eager before two
+# matrix reductions. Keep them distinct from unsupported graph controls.
+COST_EAGER = ("R0321", "R0408", "R0460")
+FALLBACK_CONTROLS = (
+    "R0210",
+    "R0454",
+    "R0457",
+    "R0480",
+    "R0497",
+    *MATRIX_CONTROLS,
+    *VECTOR_CONTROLS,
+)
 # Exercise distinct tail widths as well as a vector tile boundary. Preserve
 # the older shape order and random streams when extending the replay.
 MATRIX_SWEEP = ((31, 17), (257, 128), (1601, 127))
@@ -109,9 +181,13 @@ VECTOR_SWEEP = ((2047,), (2048,), (2049,))
 def _shapes(case):
     if case in MATRIX_CASES:
         return ((256, 256), (4096, 256), *MATRIX_EXTRA, *MATRIX_SWEEP)
-    if case in ("R0272", "R0453", "R0485"):
+    if case in MATRIX_CONTROLS:
+        return ((256, 256), (4096, 256), MATRIX_SWEEP[0])
+    if case in VECTOR_CONTROLS:
+        return ((65536,), (1048576,), VECTOR_SWEEP[-1])
+    if case in ("R0272", "R0453", "R0485", *MATRIX_LOSSES):
         return ((256, 256), (4096, 256), *MATRIX_SWEEP)
-    return ((65536,), (1048576,), *(VECTOR_SWEEP if case == "R0561" else ()))
+    return ((65536,), (1048576,), *(VECTOR_SWEEP if case in ("R0561", "R0320") else ()))
 
 
 TOTAL = 3 * len(sci.CASES) + len(EXTRA) + sum(1 + len(_shapes(key)) for key in REVIEWED)
@@ -191,10 +267,35 @@ def data(case, initial):
         xs = []
         for k, x in enumerate(initial):
             # Retain the row broadcasts and keep square roots and divisors in domain.
-            positive = (case, k) in (("R0174", 1), ("R0463", 0))
-            xs.append(rng.uniform(0.25 if positive else -1, 1, size=shape[-x.ndim :]).astype("f"))
+            positive = (
+                case == "R0209"
+                or (case in ("R0463", "R0464", "R0468") and k == 0)
+                or (case in ("R0174", "R0188", "R0471") and k == 1)
+            )
+            values = rng.uniform(0.25 if positive else -1, 1, size=shape[-x.ndim :])
+            if case == "R0492":
+                # Keep exp(-sum(x**2)) away from underflow as the vector grows.
+                values /= np.sqrt(values.size)
+            xs.append(values.astype("f"))
         label = str(np.prod(shape)) if j < 2 else "extra-" + "x".join(map(str, shape))
         yield label, xs
+
+
+def compare_outputs(case, out, expected):
+    """Compare scalar values only for reviewed keepdims migrations."""
+    if expected.ndim == 0:
+        matrix = case in (*MATRIX_LOSSES, "R0209", "R0471", "R0188")
+        shape = (1, 1) if matrix else (1,)
+        if out.shape != shape or out.dtype != np.float32:
+            raise ValueError(f"Unexpected reduction output in {case}: {out.shape} {out.dtype}")
+        out = out.reshape(())
+        if case in ("R0320", "R0321"):
+            # The driver wraps the float32 mean in float(). Widen only the
+            # migrated value, never round the reference or accept a lower dtype.
+            if expected.dtype != np.float64:
+                raise ValueError(f"Expected a Python float in {case}")
+            out = out.astype(np.float64)
+    return out, expected
 
 
 def benchmark(args):
@@ -215,6 +316,7 @@ def benchmark(args):
         "archive": sci.ARCHIVE,
         "numpy": np.__version__,
         "policy": {k: os.getenv(k, "0") for k in ("ASNUMPY_910_STABLE", "ASNUMPY_910_COST")},
+        "numpy_fp32": os.getenv("ASNUMPY_910_NUMPY_FP32", "0"),
         "warmup": args.warmup,
         "rounds": args.rounds,
     }
@@ -225,11 +327,16 @@ def benchmark(args):
         capture = time.perf_counter_ns()
         compiled = ap.compile(eager)
         capture_us = (time.perf_counter_ns() - capture) / 1000
+        capture = time.perf_counter_ns()
+        ap.compile(eager)
+        repeat_us = (time.perf_counter_ns() - capture) / 1000
         for scale, xs in data(case, initial):
             before = fingerprint(xs)
             previous = compiled.template_cache_info()
             first = {}
-            expected = np.asarray(oracle(*xs))
+            reference = oracle(*xs)
+            expected = np.asarray(reference)
+            output_contracts = {}
             timings = {"eager": [], "compiled": []}
             methods = (("eager", eager), ("compiled", compiled))
             for i in range(-args.warmup, args.rounds):
@@ -244,8 +351,12 @@ def benchmark(args):
                     if i >= 0:
                         timings[name].append(elapsed)
                     if i in (-args.warmup, args.rounds - 1):
-                        if out.shape == (1,) and expected.ndim == 0:
-                            out = out.reshape(())
+                        output_contracts[name] = {
+                            "shape": out.shape,
+                            "dtype": str(out.dtype),
+                            "strict": out.shape == expected.shape and out.dtype == expected.dtype,
+                        }
+                        out, expected = compare_outputs(case, out, expected)
                         if (
                             out.dtype != expected.dtype
                             or out.shape != expected.shape
@@ -259,7 +370,7 @@ def benchmark(args):
             us = {k: statistics.median(t) for k, t in timings.items()}
             plan = compiled.fusion_plan()
             if all(v == "1" for v in info["policy"].values()) and bool(plan) == (
-                case in FALLBACK_CONTROLS
+                case in FALLBACK_CONTROLS or case in COST_EAGER
             ):
                 raise RuntimeError(f"Unexpected route in {case} {scale}")
             current = compiled.template_cache_info()
@@ -268,9 +379,16 @@ def benchmark(args):
                     "case": case,
                     "scale": scale,
                     "input_sha256": before,
+                    "reference": {
+                        "type": type(reference).__name__,
+                        "shape": expected.shape,
+                        "dtype": str(expected.dtype),
+                    },
+                    "outputs": output_contracts,
                     "source_sha256": sha(source.encode()),
                     "migration_sha256": sha(text.encode()),
                     "capture_us_per_function": capture_us,
+                    "repeat_compile_us_per_function": repeat_us,
                     "first_call_us": first,
                     "template_hits": current.hits - previous.hits,
                     "template_misses": current.misses - previous.misses,
@@ -278,6 +396,7 @@ def benchmark(args):
                     "samples_us": timings,
                     "plan": plan,
                     "fallback_control": case in FALLBACK_CONTROLS,
+                    "cost_eager": case in COST_EAGER and info["policy"]["ASNUMPY_910_COST"] == "1",
                 }
             )
             print(case, scale, us, [s["kind"] for s in plan] or ["fallback"])

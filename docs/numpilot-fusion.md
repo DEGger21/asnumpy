@@ -65,7 +65,7 @@ Unsupported functions remain eager. Device errors propagate without replay.
 
 ## Opt-in graph routing on Ascend 910
 
-Build with `ASNUMPY_ENABLE_FUSION=ON`. Set the two experimental switches
+Build with `ASNUMPY_ENABLE_FUSION=ON`. Set the experimental switches
 before decorating a function or calling `ap.compile`. They default to off.
 
 ```python
@@ -105,6 +105,48 @@ execution. Ordinary functions without the decorator retain their behavior.
 * Single-group broadcast calibration used 252 synthetic expression/shape
   pairs. The trained parameters describe the 910, including width-dependent
   transfer costs. Recheck them when hardware or runtime versions change.
+
+### Function capture and short graphs
+
+`ap.compile` accepts the existing NumPilot upload guards and returns a
+fresh wrapper on each call. A process-local LRU keeps up to 128 immutable
+syntax results keyed by the Python code object and filename. The cache
+does not retain function objects, globals, inputs or device allocations.
+Missing or stale source can be retried. For short generated modules the
+compiler reads the definition from the registered source lines, skipping
+the input builder. It checks the definition against the code object without
+executing the function. The original binding checks, policies, shape caches
+and counters remain local to each wrapper.
+
+For a single-use chain the planner validates the input layout and encodes
+one program. Shared expressions, branches and failed layout checks retain
+the original planning paths. A nested 2-D mean with `keepdims=True` on
+axis 1 followed by axis 0 keeps both reductions in the original order.
+The planner can fuse vector operations on either side. With cost selection
+enabled, a pair of vector operations followed only by those two means
+remains eager. On the measured 910 the saved dispatch did not cover the
+extra routing cost.
+
+### Matching the NumPy FP32 reduction order
+
+Set `ASNUMPY_910_NUMPY_FP32=1` **before** `ap.compile` to prioritize
+agreement with NumPy 2.2.6 FP32 on C-contiguous, multi-column inputs.
+For a recognized axis-0 normalization this policy takes precedence over
+stable centering and tile selection. The plan reports `numpy_fp32_column`.
+It accepts 2–65536 rows and 2–4096 columns. Single columns use a different
+NumPy reduction order. Unsupported sizes and non-C-contiguous host views
+use the eager function. For device inputs the reference is the dense
+matrix after upload.
+
+Each 910 vector core owns a stripe of columns. It accumulates rows in input
+order, carries FP32 sums across tiles and rounds division by the row count
+to nearest even. This avoids a one-ULP error in the mean that can dominate
+a centered, nearly constant column. Very tall inputs give up parallel
+reduction across rows. The switch is intended for numerical compatibility.
+It can be slower and can reproduce FP32 cancellation or overflow. For a
+more accurate statistical estimate, use `ASNUMPY_910_STABLE=1` with the
+FP32 compatibility switch off. Neither mode promises bitwise equality.
+
 
 ### Reuse across input shapes
 
@@ -154,7 +196,63 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
-### Layout-template measurements on Ascend 910
+### Capture and planning measurements on Ascend 910
+
+The replay now covers 35 audited program IDs and 172 inputs, including
+35 original drivers. With stable centering and cost selection enabled,
+107 inputs used fusion, 18 stayed eager by cost and 47 exercised unsupported
+graphs. The 104 inputs retained from `db2ea39` preserved their source,
+migration and input hashes and execution plans.
+
+Both the eager and compiled results passed the original NumPy value checks
+(`rtol=5e-5`, `atol=5e-6`). Of 172 results, 104 also matched the original
+shape and dtype exactly. The other 68 were reviewed scalar reductions with
+one or two retained singleton dimensions. In 12 of those the original
+driver wrapped the FP32 result in a Python `float`. The comparison widens
+the migrated result for those cases. The report preserves raw shapes and
+dtypes separately. These are properties of the existing migrations.
+
+Each of three processes compared both Python planners with the same
+previous native binary and reduced logging. The final native build was
+replayed separately with both normalization policies. Times below are
+medians in microseconds. Take the median within each process, then across
+processes for each input, then across inputs. A cold capture builds a fresh
+wrapper with an empty syntax cache. Repeat compilation creates a second
+wrapper for the same function. The runtime is already initialized.
+
+| Measurement | Inputs | `db2ea39` | Current |
+| --- | ---: | ---: | ---: |
+| Cold compile, one original input per program | 35 | 1078.65 | 412.04 |
+| Repeat compile, one original input per program | 35 | 1029.82 | 35.79 |
+| Single-step planning with empty caches | 44 | 84.17 | 57.20 |
+| Multi-step planning with empty caches | 45 | 436.56 | 422.60 |
+| Cold compile and first call, retained inputs | 104 | 2484.28 | 1511.11 |
+| Warm call, retained inputs | 104 | 509.76 | 508.07 |
+
+Each input had four cold trials, ten planning probes where applicable,
+four warmup calls and fourteen timed warm calls per process. End-to-end
+measurements include host uploads, execution, synchronization and download.
+They exclude migration, data generation and building. The median paired
+warm time ratio on the retained inputs was 0.998. All 36 single-step vector inputs planned faster (137 to 74 µs).
+The other eight single-step inputs use dedicated column normalization.
+Four warm timings regressed by more than 5% in the original comparison.
+Their differences were below 1% in a separate follow-up with four sets
+of 40 alternating measurements. The 12 newly fused
+nested-mean cases paid more for a first call after compilation (750 to
+1003 µs), but improved with capture included (1939 to 1471 µs) and after
+warmup (673 to 545 µs).
+
+On the same 756 normalization stress cases, ordered mode passed all checks
+against NumPy FP32 and stable mode passed all checks against a float64
+reference computed from the rounded inputs. The two references disagreed
+beyond tolerance in 220 cases. The checks include matching NaNs and
+distinguish the signs of infinities. A further 144 ordered checks passed
+on 12 shapes with near-constant values and scales from 1e-32 to 1e32.
+The cost of row ordering is most visible on tall, narrow matrices.
+For 65536 × 2, a device-resident input with result download took 0.47 ms
+in stable mode and 7.72 ms in ordered mode (16 warm measurements).
+
+### Historical layout-template measurements at `db2ea39`
 
 The expanded replay covers 21 realworld-v2 program IDs and 104 inputs
 (21 original drivers and 83 shape variants). Four additional IDs change
