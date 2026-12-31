@@ -19,6 +19,7 @@ import operator
 
 import numpy as np
 
+from . import _core
 from ._core.math import (
     absolute as _absolute,
 )
@@ -304,16 +305,27 @@ def tan(x: ArrayLike) -> ndarray:
     return ndarray(_tan(x))
 
 
+_inverse_trig = getattr(_core, "_inverse_trig", None)
+
+
+def _inverse(x, mode, fallback):
+    if _inverse_trig is not None and type(x) is ndarray:
+        result = _inverse_trig(x, mode)
+        if result is not None:
+            return ndarray(result)
+    return ndarray(fallback(x))
+
+
 def arcsin(x: ArrayLike) -> ndarray:
-    return ndarray(_arcsin(x))
+    return _inverse(x, 0, _arcsin)
 
 
 def arccos(x: ArrayLike) -> ndarray:
-    return ndarray(_arccos(x))
+    return _inverse(x, 1, _arccos)
 
 
 def arctan(x: ArrayLike) -> ndarray:
-    return ndarray(_arctan(x))
+    return _inverse(x, 2, _arctan)
 
 
 def arctan2(x1: ArrayLike, x2: ArrayLike) -> ndarray:

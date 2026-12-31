@@ -31,7 +31,20 @@ import asnumpy as ap
 
 from . import _core, _fusion_cost
 from .array import full
-from .math import absolute, add, divide, exp, multiply, negative, sqrt, square, subtract
+from .math import (
+    absolute,
+    add,
+    arccos,
+    cos,
+    divide,
+    exp,
+    multiply,
+    negative,
+    sin,
+    sqrt,
+    square,
+    subtract,
+)
 from .statistics import mean, std
 from .utils import ndarray
 
@@ -44,6 +57,8 @@ _OPS = dict(
         strict=True,
     )
 )
+_ANGLES = {"sin": sin, "cos": cos, "arccos": arccos}
+_OPS.update(_ANGLES)
 _UPLOAD = ndarray.from_numpy
 _PAIR = getattr(_core, "_fused_pair", None)
 _ROW_MEAN = (True, 1)
@@ -60,6 +75,21 @@ class _Graph(NamedTuple):
     arity: int
     upload: bool
     nodes: tuple
+
+
+# This order preserves the intermediate FP32 products before arccos.
+_ZENITH = (
+    _Node("cos", (2,)),
+    _Node("cos", (0,)),
+    _Node("multiply", (3, 4)),
+    _Node("cos", (1,)),
+    _Node("multiply", (5, 6)),
+    _Node("sin", (2,)),
+    _Node("sin", (0,)),
+    _Node("multiply", (8, 9)),
+    _Node("add", (7, 10)),
+    _Node("arccos", (11,)),
+)
 
 
 def _attribute(expr, name, attr):
@@ -205,7 +235,7 @@ def _lower(expr, names, nodes):
         elif not keep:
             attrs = (False,)
     elif (
-        op not in _VECTOR
+        (op not in _VECTOR and op not in _ANGLES)
         or len(inputs) != (2 if op in _VECTOR[:4] else 1)
         or getattr(expr, "keywords", [])
     ):
@@ -280,6 +310,9 @@ def _capture_code(code, filename):
             names[name] = _lower(stmt.value, names, nodes)
         root = _lower(body[-1].value, names, nodes)
         graph = tuple(nodes)
+        if any(n.op in _ANGLES for n in graph[arity:]):
+            if not upload or arity != 3 or graph[arity:] != _ZENITH:
+                return None
         # Accept a row mean only inside a nested 2-D mean. Other axes
         # and dropped dimensions are outside the matrix program ABI.
         for i, n in enumerate(graph):
@@ -1032,6 +1065,8 @@ def _specialize(graph, shapes, steps, stable, ordered):
 
 
 def _run_special(choice, args, steps):
+    if choice.kind == "zenith":
+        return _core._zenith(args)
     if choice.kind == "real_power":
         return _core._real_power(args[0])
     if choice.kind == "scaled_mean":
@@ -1118,6 +1153,10 @@ def compile(fn):
 
     @functools.lru_cache(maxsize=64)
     def plan(shapes):
+        if "arccos" in ops:
+            if cost and hasattr(_core, "_zenith") and _fusion_cost.zenith(shapes):
+                return (), None, _Special("zenith")
+            return (), None, None
         try:
             steps = _schedule(
                 graph, shapes, stable=stable, cost=cost, templates=templates, numpy_fp32=numpy_fp32
@@ -1261,7 +1300,7 @@ def compile(fn):
                     n.op for n in graph.nodes[graph.arity :] if n.op not in ("full", "unit")
                 ),
                 "kind": latest_special.kind,
-                "groups": len(latest),
+                "groups": 1 if latest_special.kind == "zenith" else len(latest),
             }
             if latest_special.chunks:
                 item["chunks"] = latest_special.chunks

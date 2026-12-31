@@ -38,6 +38,8 @@ extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t, float);
 extern "C" int AsNumpyVectorNormalize(void*, void*, void*, uint32_t, uint32_t);
 extern "C" int AsNumpyRelativeMean(void*, void*, void*, uint32_t, float);
+extern "C" int AsNumpyZenith(void*, void*, void*, void*, uint32_t);
+extern "C" int AsNumpyInverseTrig(void*, void*, uint32_t, uint32_t);
 extern "C" int AsNumpyRealPower(void*, void*, uint32_t);
 extern "C" uint32_t AsNumpyMatrixWorkspace(uint32_t, uint32_t);
 extern "C" int AsNumpyLaunchMatrixMean(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -385,6 +387,50 @@ py::object VectorNormalize(const py::object& input, bool stable) {
     return Finish(rc, std::move(out));
 }
 
+// The short sin/cos polynomials require |angle| <= 1 radian. This
+// specialization only examines existing host operands, never a device
+// buffer or cached extrema. Check every call, including reused addresses.
+py::object Zenith(const py::tuple& args) {
+    if (args.size() != 3)
+        return py::none();
+    for (const auto& item : args) {
+        if (!py::isinstance<py::array>(item))
+            return py::none();
+        auto a = py::reinterpret_borrow<py::array>(item);
+        if (!a.dtype().is(py::dtype::of<float>()) || !a.ndim() || !(a.flags() & py::array::c_style) || a.size() <= 0 ||
+            a.size() > 65536)
+            return py::none();
+        const auto* bytes = static_cast<const uint8_t*>(a.data());
+        for (py::ssize_t i = 0; i < a.size(); ++i) {
+            float value;
+            std::memcpy(&value, bytes + i * sizeof(float), sizeof(float));
+            if (!(std::abs(value) <= 1.0f))
+                return py::none();
+        }
+    }
+    Inputs batch;
+    if (!batch.Read(args))
+        return py::none();
+    const auto* v = batch.values;
+    if (v[1].shape != v[0].shape || v[2].shape != v[0].shape)
+        return py::none();
+    NPUArray out(v[0].shape, ACL_FLOAT);
+    if (!SupportsArray(out))
+        return py::none();
+    const int rc = AsNumpyZenith(v[0].ptr, v[1].ptr, v[2].ptr, out.device_address(), v[0].tensorSize);
+    return Finish(rc, std::move(out));
+}
+
+py::object InverseTrig(const NPUArray& x, uint32_t mode) {
+    if (mode > 2 || !SupportsArray(x) || !Is910B())
+        return py::none();
+    NPUArray out(x.shape, ACL_FLOAT);
+    if (!SupportsArray(out))
+        return py::none();
+    int rc = AsNumpyInverseTrig(x.device_address(), out.device_address(), x.tensorSize, mode);
+    return Finish(rc, std::move(out));
+}
+
 py::object RealPower(const py::object& value) {
     if (!Is910B())
         return py::none();
@@ -565,6 +611,8 @@ void bind_fusion(pybind11::module_& module) {
     module.def("_matrix_mean_program", &MatrixMeanProgram);
     module.def("_upload_program", &UploadProgram);
     module.def("_vector_normalize", &VectorNormalize);
+    module.def("_zenith", &Zenith);
+    module.def("_inverse_trig", &InverseTrig, py::arg("x").noconvert(), py::arg("mode"));
     module.def("_real_power", &RealPower);
     module.def("_scaled_mean", &ScaledMean);
     module.def("_vector_tile", &VectorTile);

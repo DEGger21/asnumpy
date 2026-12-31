@@ -193,3 +193,8 @@ def normalization_chunks(elements):
 def pinned_output(nbytes):
     """Limit direct downloads to the measured 256 KiB through 4 MiB range."""
     return (1 << 18) <= nbytes <= (1 << 22)
+
+
+def zenith(shapes):
+    """One 2048-element tile per core. No cross-tile reuse or broadcasts."""
+    return shapes[0] == shapes[1] == shapes[2] and 1 <= math.prod(shapes[0]) <= 32 * 2048
