@@ -307,6 +307,211 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
+### Host transfer, reduction scheduling and direct migration after `51ae91f`
+
+This experiment follows the [KDA](https://github.com/NVlabs/kda/tree/0fdb470214e5ffe2e299f7b915c5a637dbbbd1ce)
+practice of extracting tasks from real programs, keeping the reference
+outside the candidate process and checking the winning schedule back in
+the full program. All timings here are from a 910. The baseline is
+`51ae91f` with the same precision and cost switches unless specified.
+The mathematical reference is the original NumPy function. Ratios above
+one mean that the candidate was faster.
+
+#### Reproduce the paired runs
+
+Use separate fusion-enabled module roots, the reviewed NumPilot-scientific
+checkout and the unmodified realworld-v2 ZIP. Set `ASCEND_RT_VISIBLE_DEVICES`
+to one available 910. The CPU IDs below are examples from the measurement
+host. Use available cores on your machine and fresh output paths.
+
+```bash
+export ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 ASNUMPY_910_NUMPY_FP32=1
+builds=(--baseline /path/to/old/module --candidate /path/to/new/module)
+for pinned in 0 1; do
+  ASNUMPY_910_PINNED_OUTPUT=$pinned python examples/evaluate_fusion_tasks.py \
+    "$ARCHIVE" "${builds[@]}" --cpus 50 56 64 69 --rounds 6 --output "tasks-$pinned.json"
+done
+ASNUMPY_910_PINNED_OUTPUT=1 python examples/evaluate_fusion_corpus.py \
+  "$ARCHIVE" "${builds[@]}" --cpus 50 64 --rounds 3 --output corpus.json
+python examples/evaluate_fusion_mape.py "$ARCHIVE" "${builds[@]}" \
+  --cpus 50 56 64 69 --rounds 10 --emit-dir migrated --output mape.json
+python migrated/R0440.py
+```
+
+Each timed call takes host inputs and returns a synchronized NumPy result.
+Compilation, first planning, IPC, reference execution and profiler runs
+are outside the timer. Each block drops its first call. We pair medians
+on the same CPU, reverse or rotate the execution order, then take the
+median ratio for each workload. The tables report geometric means of
+these ratios. A separate ratio of summed workload medians gives greater
+weight to expensive calls. Different benchmark cohorts stay separate.
+
+#### Bounded host output reuse
+
+Set `ASNUMPY_910_PINNED_OUTPUT=1` before `ap.compile` to opt in. Cost
+selection must also be enabled. This changes the ownership of eligible
+NumPy results, so it defaults to off. Only fresh compiled results can
+request the policy. On `.to_numpy()` or `.get()`, a dense FP32 output of
+256 KiB through 4 MiB can copy directly into one of two reusable pinned
+host allocations. No output buffer is reserved for a device-only result.
+The limit is 8 MiB per module. If allocation fails or both buffers have
+live readers, the ordinary owned download is used. Copy errors propagate.
+
+Each returned array is writable. Its base capsule keeps the allocation
+busy until the last derived view is released. Such arrays have
+`OWNDATA=False`. Call `.copy()` before resizing or if independent ownership
+is required. Explicit AsNumpy CANN reset and finalization raise `ValueError`
+while a view is live. Release all pinned arrays and views first. On exit
+with outstanding views, process teardown reclaims the pool so later exit
+handlers can still read the results.
+
+For R0272 at 1601 × 127, the same build was measured with and without
+pinning on four CPUs at eight address offsets. The 32 paired blocks used
+ABBA or BAAB order with 24 retained calls per path and block.
+
+| Measurement in µs | Ordinary p50 | Pinned p50 | Ordinary p95 | Pinned p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Upload and compute | 273.41 | 276.72 | 397.23 | 382.40 |
+| Download and sync | 138.95 | 75.85 | 189.56 | 109.06 |
+| End to end | 413.65 | 352.37 | 580.41 | 487.40 |
+| Including CPU sum | 544.13 | 487.43 | 775.43 | 679.43 |
+
+The upload and compute portion still varies. Pinning only targets the
+download. The CPU consumer measurement includes a NumPy sum over the
+downloaded result. A separate growth probe measured the first 4 MiB
+pinned transfer at 445.96 µs after warming the ordinary path. The median
+for repeated transfers of the same size was 261.86 µs.
+
+| Paired workloads | Count | First run | Reversed CPU order |
+| --- | ---: | ---: | ---: |
+| Ordinary downloads, all | 513 | 0.983× | 0.986× |
+| Ordinary downloads, original | 70 | 0.980× | 0.960× |
+| Ordinary downloads, scaled | 443 | 0.983× | 0.991× |
+| Pinned policy, all | 513 | 1.026× | 1.020× |
+| Pinned policy, original | 70 | 1.000× | 0.966× |
+| Pinned policy, scaled | 443 | 1.031× | 1.029× |
+| Pinned policy, used a slot | 83 | 1.168× | 1.287× |
+| Pinned policy, no slot | 430 | 1.001× | 0.975× |
+
+With ordinary downloads, the ratios of summed medians were
+0.986× and 0.999×. 26 workloads were below 0.95× in both runs.
+With the pinned policy, the ratios of summed medians were
+1.041× and 1.061×. Two workloads were below 0.95× in both runs.
+
+Of the 26 recurring slowdowns with ordinary downloads, 18 were eager
+controls and five used matrix means. This leaves an unresolved
+end-to-end regression in the ordinary configuration. These observations
+do not isolate the cost of a single code change.
+
+The original cohort has 326 planned executions and 187 intentional
+eager controls. All 83 eligible workloads used the pool on all 58
+observed calls, including checks and warmups. The other 430 never did.
+R0484 (original) and R0217 (64 × 127) were the two repeat slowdowns
+with the pinned policy. Neither used the pool. **There is no general
+small-input speedup.** The transfer decision uses the byte count and
+actual availability of a free slot. The graph partitioner does not
+assume that a future download will occur.
+
+#### Normalization on the device
+
+For R0561 the kernel batches the eight FP32 accumulators in each leaf
+and merges adjacent pairs with alternating even and odd gathers. For
+irregular chunks it reconstructs the original split positions, stages
+only the missing eight-lane groups as zeros and explicitly processes
+the rightmost tail. Batching requires 16, 32 or 64 leaves with at least
+nine complete groups per leaf and space for the padding. Other shapes
+retain the balanced or depth-first schedule. The per-core buffer uses
+74,816 bytes. No additional global pass is required.
+
+For each of 23 lengths from 8 to 1,048,576 we summed the durations of
+the one or three device tasks in each call. The median uses the last
+18 of 23 profiler repetitions. Inputs were already on the device.
+
+| Precision | All lengths | ≤1024 | 7901 | 8192 | 1,048,576 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordered | 1.221× | 0.949× | 4.01× | 1.80× | 1.53× |
+| Stable | 1.214× | 0.943× | 3.99× | 1.80× | 1.51× |
+
+The short-vector penalty is at most 0.22 µs in this sweep. The
+end-to-end ratio for the 16 R0561 workloads with ordinary outputs is
+1.006× in the first run and 0.996× with the CPU order reversed.
+
+Both precision policies replayed all 513 workloads with unchanged
+outputs and plans. A separate 17,054-output sweep covered lengths
+1–8192, multi-core tails and adversarial data. Only 53 mixed signed-zero
+outputs changed. They now preserve the zero signs of the shifted reference.
+The ordered mode targets NumPy FP32 and the stable mode targets the
+higher-precision result. Each passed 756 matrix checks against its own
+reference. A candidate using a different pair reduction was discarded
+after it failed the numerical checks.
+
+#### Independent evaluation of the other 57 migrations
+
+The [additional evaluator](../examples/evaluate_fusion_corpus.py) checks
+both source and migrated code digests. It validates every output in
+order, including three reviewed 2 × 2 list returns flattened by NumPilot
+and four scalar conventions. Workers receive the migrated source and
+inputs. The parent evaluates the original function, checks input
+fingerprints, every shape, dtype, finite value and numerical error
+(`rtol=5e-5`, `atol=5e-6`), and compares the initial and final observations.
+
+| Workloads | Passed | Same error in both builds | Nonfinite NumPy reference |
+| --- | ---: | ---: | ---: |
+| Original drivers | 44 | 2 | 11 |
+| Three additional inputs per driver | 135 | 36 | 0 |
+| Total | 179 | 38 | 11 |
+
+All 108 workloads from 27 multiple-output programs passed. The 38
+mismatches involve R0002–R0005, R0028, R0044, R0095–R0096, R0140–R0141
+and R0146–R0147. All 228 outcomes, including component digests, matched
+the baseline. Only the 179 passing workloads were timed. Every one used
+eager execution. The first run measured 0.968× and the reversed order
+measured 0.978×. These are coverage and regression controls. This covers
+all 127 migrations from the original inventory, with 692 passing workloads
+out of 741. Successful migration alone does not establish numerical parity.
+
+In a separate diagnostic, we reproduced the 38 output mismatches
+and substituted NumPy only for inverse trigonometric calls on the
+same intermediate FP32 values. 36 of the 38 results then met tolerance.
+These substitutions are excluded from all pass counts and timings.
+R0095 at length 2048 and R0096 at 33 × 257 remained outside tolerance.
+No CPU workaround was added to AsNumpy.
+
+#### Two direct migrations and a one-launch relative mean
+
+R0439 and R0440 were outside those 127 programs. The existing front end
+rejected a tuple assignment. The [MAPE evaluator](../examples/evaluate_fusion_mape.py)
+accepts only the reviewed sources and checks that both operands are
+assigned back to themselves in the same order. It emits standalone
+AsNumpy programs locally without a model service. The entry point
+`mean_absolute_percentage_error(y_true, y_pred)` flattens equally shaped,
+nonempty FP32 vectors or matrices in C order, calls the compiled
+`forward` and restores the NumPy FP32 scalar. The timer includes these
+adapters and any required copies. The original front end remains unchanged.
+
+For a single tile of up to 2,048 elements, the native dispatcher checks
+the exact validated register sequence for `abs((x - a) / x)` followed
+by a mean. An Ascend C kernel now applies the final scale after the
+reduction on one vector core. Other programs and longer reductions
+keep their existing dispatch. There is no program ID check in the runtime.
+
+Profiler traces of the emitted programs confirm 11 single launches
+and five two-launch controls. Across 14 resident lengths from 1 to 2048,
+the device-only geometric mean was 1.710× against the build immediately
+before this specialization (`f989497`). Each length used 25 repetitions
+with the first five dropped. End to end against `51ae91f`, the 11 hits
+measured 1.032×, the five controls 0.989× and all 16 workloads
+1.019×. The reported comparison uses the previous compiled path.
+The extra eager worker includes the runtime's logging overhead.
+
+One control, R0440 at 512 × 512, ran at 0.944× in this comparison.
+Both original drivers produce zero error. The other 14 inputs include
+same-shape value changes, tails, a negative-stride view and larger arrays.
+All 16 matched the original NumPy scalar within tolerance. The two
+compiled builds agreed bit for bit. They are counted separately from
+the 127 automatic migrations. This is a reviewed lowering for one
+expression family, with no general support for tuple reassignment.
+
 ### Task extraction and 910 vector fusion after `50ae6b2`
 
 The [static extractor](../examples/extract_fusion_tasks.py) and
@@ -338,8 +543,8 @@ routing benchmark above also supports stable mode alone.
   preserving operand order, constants, shapes, axes and keepdims. An
   unreviewed digest cannot authorize execution. Two scans produced identical
   manifests. Of 1,000 programs, 873 were blocked by the migration front end
-  and 127 yielded 101 distinct graph signatures. The 57 awaiting review
-  include 27 tuple outputs. A migration failure alone says little about
+  and 127 yielded 101 distinct graph signatures. At that revision, 57 awaited review,
+  including 27 with tuple outputs. A migration failure alone says little about
   whether the underlying operators are available.
 * The parent regenerates the inventory, runs only reviewed NumPy drivers
   and checks outputs from two separately spawned processes. Each worker
