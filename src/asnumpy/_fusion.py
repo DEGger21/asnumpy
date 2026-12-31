@@ -1105,6 +1105,7 @@ def compile(fn):
     stable = os.environ.get("ASNUMPY_910_STABLE") == "1"
     cost = os.environ.get("ASNUMPY_910_COST") == "1"
     numpy_fp32 = os.environ.get("ASNUMPY_910_NUMPY_FP32") == "1"
+    pinned = cost and os.environ.get("ASNUMPY_910_PINNED_OUTPUT") == "1"
     graph = _capture(fn)
     code = getattr(fn, "__code__", None)
     ops = {node.op for node in graph.nodes if node.op not in ("arg", "unit")} if graph else set()
@@ -1159,6 +1160,13 @@ def compile(fn):
             shapes.append(shape)
         return tuple(shapes)
 
+    def output(value):
+        # Only register the download policy on this call's fresh result.
+        # Allocation is deferred until the caller actually requests NumPy.
+        if _fusion_cost.pinned_output(value.nbytes):
+            value._fusion_download = getattr(_core, "_fusion_download", None)
+        return value
+
     @functools.wraps(fn)
     def run(*args, **kwargs):
         nonlocal latest, latest_tile, latest_special
@@ -1179,7 +1187,7 @@ def compile(fn):
                     result = ndarray(raw)
                     latest, latest_special = steps, special
                     counters["fused"] += 1
-                    return result
+                    return output(result) if pinned else result
             if steps:
                 single = steps[0]
                 if cost and (not graph.upload or ndarray.from_numpy == _UPLOAD):
@@ -1215,7 +1223,7 @@ def compile(fn):
                         result = ndarray(raw)
                         latest, latest_tile = steps, tile
                         counters["fused"] += 1
-                        return result
+                        return output(result) if pinned else result
                 if (
                     graph.upload
                     and single.tiling
@@ -1231,7 +1239,7 @@ def compile(fn):
                         result = ndarray(raw)
                         latest = steps
                         counters["fused"] += 1
-                        return result
+                        return output(result) if pinned else result
                 if graph.upload:
                     args = tuple(
                         ndarray.from_numpy(v) if type(v) is np.ndarray else v for v in args
@@ -1240,7 +1248,7 @@ def compile(fn):
                     result = _execute(graph, steps, args)
                     latest = steps
                     counters["fused"] += 1
-                    return result
+                    return output(result) if pinned else result
         counters["fallback"] += 1
         return fn(*args, **kwargs)
 

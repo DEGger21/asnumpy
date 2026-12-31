@@ -15,7 +15,7 @@
 # *****************************************************************************
 
 import operator
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, overload
 
 import numpy as np
@@ -88,7 +88,13 @@ class ndarray(_ndarray):
         base_obj = _ndarray.from_numpy(host_data)
         return cls(base_obj)
 
+    _fusion_download: Callable[[_ndarray], np.ndarray | None] | None = None
+
     def to_numpy(self) -> np.ndarray:
+        if self._fusion_download is not None:
+            out = self._fusion_download(self)
+            if out is not None:
+                return out
         return super().to_numpy()  # type: ignore[no-any-return]
 
     def get(self) -> np.ndarray:

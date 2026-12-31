@@ -188,3 +188,8 @@ def power_tile(elements):
 def normalization_chunks(elements):
     """One UB pass or three launches with two aligned statistics per chunk."""
     return _ceil(elements, 8192) if 1 <= elements <= 1 << 20 else 0
+
+
+def pinned_output(nbytes):
+    """Limit direct downloads to the measured 256 KiB through 4 MiB range."""
+    return (1 << 18) <= nbytes <= (1 << 22)

@@ -19,11 +19,26 @@
 #include <algorithm>
 #include <pybind11/pybind11.h>
 
+#ifdef ASNUMPY_ENABLE_FUSION
+void DrainFusionDownloads();
+#endif
+
+namespace {
+struct BeforeTeardown {
+    BeforeTeardown() {
+#ifdef ASNUMPY_ENABLE_FUSION
+        DrainFusionDownloads();
+#endif
+    }
+};
+} // namespace
+
 void bind_cann(pybind11::module_& cann) {
     cann.doc() = "cann module of asnumpy";
     cann.def("set_device", &aclrtSetDevice, pybind11::arg("device_id"));
-    cann.def("reset_device", &aclrtResetDevice, pybind11::arg("device_id"));
-    cann.def("reset_device_force", &aclrtResetDeviceForce, pybind11::arg("device_id"));
+    cann.def("reset_device", &aclrtResetDevice, pybind11::arg("device_id"), pybind11::call_guard<BeforeTeardown>());
+    cann.def("reset_device_force", &aclrtResetDeviceForce, pybind11::arg("device_id"),
+             pybind11::call_guard<BeforeTeardown>());
     cann.def("init", &asnumpy::cann::init);
-    cann.def("finalize", &asnumpy::cann::finalize);
+    cann.def("finalize", &asnumpy::cann::finalize, pybind11::call_guard<BeforeTeardown>());
 }

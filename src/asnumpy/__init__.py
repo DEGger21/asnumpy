@@ -492,10 +492,20 @@ if os.getenv("ASNUMPY_DEBUG", "0") == "1":
     enable_logging(level="DEBUG", log_dir=os.getenv("ASNUMPY_LOG_DIR", None))
 
 
-@atexit.register
 def reset():
     reset_device(0)
     finalize()
+
+
+@atexit.register
+def _shutdown():
+    # Other exit handlers can still hold and read pinned NumPy views.
+    # Leave reclamation to process exit in that case.
+    from . import _core
+
+    if hasattr(_core, "_fusion_downloads_busy") and _core._fusion_downloads_busy():
+        return
+    reset()
 
 
 init()

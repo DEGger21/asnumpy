@@ -18,9 +18,11 @@
 #include <asnumpy/utils/npu_array.hpp>
 #include <asnumpy/utils/status_handler.hpp>
 #include <acl/acl.h>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -64,6 +66,81 @@ bool SupportsArray(const NPUArray& x) {
 bool Is910B() {
     const char* soc = aclrtGetSocName();
     return soc && std::string(soc).rfind("Ascend910B", 0) == 0;
+}
+
+// GIL-protected and shared by the compiled functions of one module. An
+// outstanding ndarray (including its views) owns a second reference to a
+// slot. Never overwrite a live result, even if that exhausts both slots.
+class DownloadPool {
+    struct Slot {
+        void* data = nullptr;
+        size_t bytes = 0;
+        void Free() {
+            if (data) {
+                ACL_RT_CHECK(aclrtFreeHost(data), "aclrtFreeHost");
+                data = nullptr;
+                bytes = 0;
+            }
+        }
+    };
+    using Handle = std::shared_ptr<Slot>;
+    std::array<Handle, 2> slots{};
+
+  public:
+    bool Busy() const {
+        for (const auto& p : slots) {
+            if (p && p.use_count() > 1)
+                return true;
+        }
+        return false;
+    }
+
+    void Drain() {
+        // Reject explicit teardown while NumPy still has a live view.
+        // No ACL call is made by a late Python or static destructor.
+        if (Busy())
+            throw std::invalid_argument(
+                "Release pinned NumPy arrays and their views before resetting or finalizing CANN");
+        for (auto& p : slots) {
+            if (p)
+                p->Free();
+            p.reset();
+        }
+    }
+
+    py::object Download(const NPUArray& x) {
+        if (!SupportsArray(x) || !x.dtype.is(py::dtype::of<float>()) || !Is910B())
+            return py::none();
+        const size_t bytes = x.tensorSize * sizeof(float);
+        if (bytes < (1u << 18) || bytes > (1u << 22))
+            return py::none();
+        for (auto& p : slots) {
+            if (p && p.use_count() != 1)
+                continue;
+            if (!p || p->bytes < bytes) {
+                if (p)
+                    p->Free();
+                auto fresh = std::make_shared<Slot>();
+                if (aclrtMallocHost(&fresh->data, bytes) != ACL_SUCCESS)
+                    return py::none();
+                fresh->bytes = bytes;
+                p = std::move(fresh);
+            }
+            auto lease = std::make_unique<Handle>(p);
+            py::capsule owner(lease.get(), [](void* ptr) { delete static_cast<Handle*>(ptr); });
+            lease.release();
+            py::array out(x.dtype, x.shape, {}, p->data, owner);
+            ACL_RT_CHECK(aclrtMemcpy(p->data, bytes, x.device_address(), bytes, ACL_MEMCPY_DEVICE_TO_HOST),
+                         "aclrtMemcpy");
+            return out;
+        }
+        return py::none();
+    }
+};
+
+DownloadPool& Downloads() {
+    static DownloadPool pool;
+    return pool;
 }
 
 // Return the exact shape only after all device and layout checks succeed.
@@ -462,7 +539,11 @@ py::object FusedPair(const NPUArray& x, const NPUArray& a, const NPUArray& b, ui
 }
 } // namespace
 
+void DrainFusionDownloads() { Downloads().Drain(); }
+
 void bind_fusion(pybind11::module_& module) {
+    module.def("_fusion_download", [](const NPUArray& x) { return Downloads().Download(x); });
+    module.def("_fusion_downloads_busy", [] { return Downloads().Busy(); });
     module.def("_normalize_host_tile", &NormalizeHostTile, py::arg("x").noconvert(), py::arg("offset"),
                py::arg("height"), py::arg("width"));
     module.def("_ordered_normalize", &OrderedNormalize, py::arg("x"), py::arg("offset"), py::arg("parallel") = false);

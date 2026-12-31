@@ -39,13 +39,13 @@ def set_device(device_id: int) -> None:
     _set_device(device_id)
 
 
-@logger.catch
+@logger.catch(exclude=ValueError)
 def reset_device(device_id: int) -> None:
     logger.info(f"Resetting device {device_id}")
     _reset_device(device_id)
 
 
-@logger.catch
+@logger.catch(exclude=ValueError)
 def reset_device_force(device_id: int) -> None:
     logger.info(f"Force resetting device {device_id}")
     _reset_device_force(device_id)
@@ -57,7 +57,7 @@ def init() -> None:
     _init()
 
 
-@logger.catch
+@logger.catch(exclude=ValueError)
 def finalize() -> None:
     logger.info("Finalizing CANN backend")
     _finalize()
