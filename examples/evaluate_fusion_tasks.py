@@ -68,6 +68,7 @@ def worker(pipe, package):
                     f = ap.compile(b.forward(key, text, xs))
                     active = key
                 initial = f.fusion_info()
+                leased = 0
             elif msg[0] == "time":
                 _, cpu, n = msg
                 os.sched_setaffinity(0, {cpu})
@@ -79,6 +80,7 @@ def worker(pipe, package):
                     dt = time.perf_counter_ns() - t
                     if rc:
                         raise RuntimeError(rc)
+                    leased += int(not out.flags.owndata)
                     if i:
                         samples.append(dt)
                     del out
@@ -92,13 +94,15 @@ def worker(pipe, package):
             diff = {
                 k: v - initial[k] for k, v in f.fusion_info().items() if k in ("fused", "fallback")
             }
-            pipe.send((out, b.fingerprint(xs), f.fusion_plan(), diff))
+            leased += int(not out.flags.owndata)
+            pipe.send((out, b.fingerprint(xs), f.fusion_plan(), diff, leased))
+            del out
     except BaseException:
         pipe.send({"error": traceback.format_exc()})
 
 
 def judge(key, ref, reply, digest):
-    out, checksum, plan, hits = reply
+    out, checksum, plan, hits, *leases = reply
     if checksum != digest:
         raise ValueError(f"Input changed for {key}")
     y, expected = b.compare_outputs(key, out, ref)
@@ -116,6 +120,7 @@ def judge(key, ref, reply, digest):
         "dtype": str(out.dtype),
         "plan": plan,
         "hits": hits,
+        "leased": leases[0] if leases else 0,
         "max_abs": float(np.abs(y - expected).max()),
     }
 
@@ -148,11 +153,14 @@ def measure(pool, key, text, src, label, xs, fn, n, cpus, idx):
         end = judge(key, ref, receive(p), digest)
         hits = end.pop("hits")
         first = starts[name].pop("hits")
+        initial_leases = starts[name].pop("leased")
+        leases = end.pop("leased")
         route = "fused" if end["plan"] else "fallback"
         counts = {k: int(k == route) for k in ("fused", "fallback")}
         total = 2 + 2 * len(cpus) * (n + 1)
         if (
-            end != starts[name]
+            leases != initial_leases * total
+            or end != starts[name]
             or first != counts
             or hits != {k: v * total for k, v in counts.items()}
         ):
@@ -160,6 +168,7 @@ def measure(pool, key, text, src, label, xs, fn, n, cpus, idx):
         if bool(end["plan"]) == (key in b.FALLBACK_CONTROLS):
             raise ValueError(f"Unexpected route for {key} {label} {name}")
         starts[name]["hits"] = hits
+        starts[name]["leased"] = leases
     times = {k: median(median(t) for t in v) / 1000 for k, v in samples.items()}
     ratio = {
         k: median(median(a) / median(c) for a, c in zip(v, samples["candidate"], strict=True))
@@ -233,6 +242,7 @@ def run(opts):
     report = {
         "archive": tasks["archive"],
         "contract": tasks["contract"],
+        "pinned_output": os.getenv("ASNUMPY_910_PINNED_OUTPUT") == "1",
         "env": np.__version__,
         "n": opts.rounds,
         "packages": {},
