@@ -252,7 +252,65 @@ REVIEWED = {
         "04f132092df04fe6652f4590105c83661ba5d49483894b0cbe11d616c4dc6d4a",
         "c83e6acb8f5c922cd2bdde5287e2bc733eb248d2518b829cdfc4d5367e77df78",
     ),
+    # Reviewed controls from the automatic migration inventory.
+    "R0006": (
+        "09d5119d3a2f873e0a2894f9df0a7013c04af863bfc4e65fd0ec29f6659f71dd",
+        "c656ed664699a51d6898ebd994fae2f940f68c87d4c593eec97d7313083da10f",
+    ),
+    "R0007": (
+        "fa2c9bf072172693b0a5acb6329e24a7ad6a6ec1b34c730e71b9a96ad9addcb1",
+        "25da5d0175e70cee9fc49d3e18e48a7a41ee1f8eeeebc8823d6b96a5f38b01b1",
+    ),
+    "R0008": (
+        "3fe259c7c50c59b4c530ce1a9ad0a2d7333dc571261face1134d7e9dce9562de",
+        "288ea1f131fda3054df65ae5d5acfa4f0b6af6a1f4a805c42071d6d183f584a2",
+    ),
+    "R0009": (
+        "0f5e2e48b5029f334d5bc33818eeac53d731966db65a300a19f70ebacb7d6013",
+        "b4addb7cc95fa26787ae3cf2f77fddb0192b0619a9ff178c306f21a3c6c99e73",
+    ),
+    "R0010": (
+        "d417857cb0b569b86caef5e399faf26b5cb96bee5269d349d4950f41cb8ba230",
+        "bf5efecc872b1f01cbbc5b69b122930d5c1833fe9f6328abcd7027bd070c8d37",
+    ),
+    "R0211": (
+        "f0e38a481420b79822314a5195fc223043b3cecef50a6581b9638aa7bf57609a",
+        "1f1fa3647f411f2896e1d260ef86385be1b9a48dd79ed9e8031d7822c01ce0a8",
+    ),
+    "R0216": (
+        "914da7fd17c444a0dbc8a6b9be2a19518608d61e819aef451605628ae62f00f7",
+        "c71a9f090ac0146265c3f9bbd7a17aa09893c53e512395d1fec17a3c2a0ca0c1",
+    ),
+    "R0217": (
+        "6d6e125558b59ea599da6fddeb3a386024a8f6f2088c6e4c8622af3afd143939",
+        "50f6ecd92bc09fb2ed0db28c0a1f2d443eac1c2f43050553e34b18d63330d347",
+    ),
+    "R0491": (
+        "9386c9a9ba4c1c6eeb3e1f6d163d0b48f49525b2a846e41e95e32102c144fa96",
+        "7141549a02d9371d97954dc06980384f4973939e1d28de452df52e94ae5e5124",
+    ),
+    "R0493": (
+        "73264f3c7b5214aaaec61f86c9ba5129b631187dfd159b15c0feb1e8fe2466fd",
+        "a7819e557b1bb5ebd30d0769bdd8f0a460e645e8f570ad67290e3065553b4daf",
+    ),
+    "R0498": (
+        "9dc309194f3cdf1883631aa8dae6b396cfe282903939695ab2019637e621d050",
+        "0d55df4d3299409c9b226bbd18c5afe07ec8c648035ba8dd1386111da7c77b19",
+    ),
 }
+INVENTORY_CONTROLS = (
+    "R0006",
+    "R0007",
+    "R0008",
+    "R0009",
+    "R0010",
+    "R0211",
+    "R0216",
+    "R0217",
+    "R0491",
+    "R0493",
+    "R0498",
+)
 UPLOAD_CONTROLS = ("R0011", "R0015", "R0019", "R0021", "R0253", "R0265", "R0443", "R0490")
 # Include partial rows, one full tile and the first two-stripe width.
 TILE_SWEEP = (
@@ -322,6 +380,7 @@ FALLBACK_CONTROLS = (
     *MATRIX_CONTROLS,
     *VECTOR_CONTROLS,
     *UPLOAD_CONTROLS,
+    *INVENTORY_CONTROLS,
     *TALL_CONTROLS,
     *DISTANCE_MATRICES,
     *DISTANCE_VECTORS,
@@ -333,6 +392,31 @@ VECTOR_SWEEP = ((2047,), (2048,), (2049,))
 
 
 def _shapes(case):
+    if case in INVENTORY_CONTROLS:
+        if case in ("R0007", "R0211", "R0217", "R0491", "R0493", "R0498"):
+            return ((31, 17), (64, 127), (33, 257))
+        return VECTOR_SWEEP
+    if case == "R0271":
+        return ((65536,), (1048576,), (8191,), (8192,), (8193,), (262144,), (262145,))
+    if case == "R0272":
+        return (
+            (256, 256),
+            (4096, 256),
+            *MATRIX_SWEEP,
+            (1600, 127),
+            (1601, 126),
+            (1601, 128),
+            (1602, 127),
+            (512, 511),
+            (512, 512),
+            (512, 513),
+            (127, 1601),
+            (257, 791),
+        )
+    if case in ("R0463", "R0561"):
+        short = VECTOR_SWEEP if case == "R0561" else ()
+        widths = (127, 128, 129, 4095, 4096, 4097, 8191, 8192, 8193, 65537)
+        return ((65536,), (1048576,), *short, *((n,) for n in widths))
     if case in UPLOAD_CONTROLS:
         if case in ("R0253", "R0443"):
             return ((64, 17), (255, 127), (33, 2049))
@@ -351,9 +435,9 @@ def _shapes(case):
         return ((256, 256), (4096, 256), MATRIX_SWEEP[0])
     if case in VECTOR_CONTROLS:
         return ((65536,), (1048576,), VECTOR_SWEEP[-1])
-    if case in ("R0272", "R0453", "R0485"):
+    if case in ("R0453", "R0485"):
         return ((256, 256), (4096, 256), *MATRIX_SWEEP)
-    return ((65536,), (1048576,), *(VECTOR_SWEEP if case in ("R0561", "R0320") else ()))
+    return ((65536,), (1048576,), *(VECTOR_SWEEP if case == "R0320" else ()))
 
 
 TOTAL = 3 * len(sci.CASES) + len(EXTRA) + sum(1 + len(_shapes(key)) for key in REVIEWED)
@@ -439,7 +523,7 @@ def data(case, initial):
                 or (case in ("R0174", "R0188", "R0471") and k == 1)
             )
             values = rng.uniform(0.25 if positive else -1, 1, size=shape[-x.ndim :])
-            if case in ("R0490", "R0492"):
+            if case in ("R0490", "R0491", "R0492", "R0493"):
                 # Keep exp(-sum(x**2)) away from underflow as the vector grows.
                 values /= np.sqrt(values.size)
             if case == "R0253":
@@ -452,7 +536,13 @@ def data(case, initial):
             str(np.prod(shape))
             if j < 2
             and case
-            not in (*UPLOAD_CONTROLS, *TALL_CONTROLS, *DISTANCE_MATRICES, *DISTANCE_VECTORS)
+            not in (
+                *INVENTORY_CONTROLS,
+                *UPLOAD_CONTROLS,
+                *TALL_CONTROLS,
+                *DISTANCE_MATRICES,
+                *DISTANCE_VECTORS,
+            )
             else "extra-" + "x".join(map(str, shape))
         )
         yield label, xs
@@ -467,6 +557,8 @@ def compare_outputs(case, out, expected):
             "R0209",
             "R0471",
             "R0188",
+            "R0217",
+            "R0491",
             "R0436",
             "R0477",
         )

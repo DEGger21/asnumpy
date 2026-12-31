@@ -307,7 +307,165 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
-### Shared uploads and multi-group execution on Ascend 910
+### Task extraction and 910 vector fusion after `50ae6b2`
+
+The [static extractor](../examples/extract_fusion_tasks.py) and
+[paired evaluator](../examples/evaluate_fusion_tasks.py) follow the task
+structure used in [KDA](https://github.com/NVlabs/kda/tree/0fdb470214e5ffe2e299f7b915c5a637dbbbd1ce).
+Each task records the original function, source and migration hashes, input
+builder, graph edges, shared values, reductions, numerical contract and
+performance baseline. The evaluator runs on Ascend 910 with the normal
+NumPilot and AsNumpy syntax. No CUDA tooling is required.
+
+```bash
+# Each module root contains its own asnumpy package and compiled extension.
+python examples/extract_fusion_tasks.py "$ARCHIVE" --output tasks.json
+python examples/evaluate_fusion_tasks.py "$ARCHIVE" \
+  --baseline /path/to/baseline/module --candidate /path/to/candidate/module \
+  --rounds 6 --output evaluation.json
+```
+
+Use the same external NumPilot-scientific source as the routing benchmark
+and a fresh output path. Set `ASCEND_RT_VISIBLE_DEVICES` to one available
+910 before starting. Both builds need fusion enabled. The evaluator sets
+the stable, cost and ordered FP32 flags in both workers. The standalone
+routing benchmark above also supports stable mode alone.
+
+#### From a real call to a measured task
+
+* The extractor parses the pinned archive and NumPilot migrations without
+  executing their Python source. It interns identical expressions while
+  preserving operand order, constants, shapes, axes and keepdims. An
+  unreviewed digest cannot authorize execution. Two scans produced identical
+  manifests. Of 1,000 programs, 873 were blocked by the migration front end
+  and 127 yielded 101 distinct graph signatures. The 57 awaiting review
+  include 27 tuple outputs. A migration failure alone says little about
+  whether the underlying operators are available.
+* The parent regenerates the inventory, runs only reviewed NumPy drivers
+  and checks outputs from two separately spawned processes. Each worker
+  imports its own build, receives inputs and migrated code, and returns
+  results, input hashes, plan information and counter deltas. The reference
+  stays in the parent. This separates measurement and checking for trusted
+  builds. It provides no security sandbox for arbitrary code.
+* The parent checks finite values, shapes and dtypes before comparison at
+  `rtol=5e-5`, `atol=5e-6`. There were 275 exact metadata matches and 238
+  explicitly reviewed scalar/keepdims conversions per policy. Every case
+  checks the first and last output and the expected route on every call
+  via counters. Separate tests change values at a fixed address.
+* The 70 approved programs contributed 70 original and 443 scaled inputs,
+  including all 435 previous inputs with identical source, migration,
+  input and result contracts. The expansion adds 34 shape probes and 44
+  inputs from 11 eager controls. Each precision policy passed all 513
+  comparisons for eager and compiled AsNumpy. There were 326 planned
+  calls and 187 intentional eager controls per sweep.
+* A separate trial of R0002–R0005 found 14 failures on 16 inputs with
+  inverse trigonometric functions and degree conversion. Baseline and
+  candidate produced identical outputs on all 16, with no fusion in
+  either build. Maximum absolute error was 0.00320435. These programs
+  remain outside the timing cohort. The unchanged tolerance still rejects
+  them.
+
+#### Execution choices
+
+The cost policy recognizes expression structure and sizes. It has no
+program IDs, cached operand addresses or cached tensor values. Unsupported
+layouts and missing native bindings retain the previous path.
+
+| Expression | Eligibility and schedule |
+| --- | --- |
+| Real FP32 `square(abs(x))` | Use one multiply for at most 262,144 elements. A host input uploads into a fresh output. A resident input always uses a separate output. One core owns each 8,192-element tile. Larger inputs keep the previous vector program. |
+| Vector map, mean and constant multiply | Match a complete two-group plan with a singleton FP32 scale. Apply the scale after the mean in the existing final reduction kernel. Preserve the singleton output and rounding order. |
+| `(x - mean(x)) / (std(x) + 1)` | Require the shared centered producer or the equivalent standard deviation expression, a one-dimensional input and stable or ordered mode. Keep up to 8,192 elements in one local tile. For larger vectors through 1,048,576 elements, launch sum, center/squared sum and normalization in order. Reuse only the private output for the centered data. Two aligned slots per chunk occupy at most 8 KiB. |
+
+Stable normalization shifts by a common first value to retain small
+deviations. Ordered normalization follows NumPy 2.2.6's contiguous FP32
+pairwise addition order with eight accumulators, 128-element leaves and
+8,192-element buffers. A changed NumPy buffer size disables that ordered
+specialization even on a cache hit. These modes have different references.
+The ordered contract covers the normalization pattern. It makes no general
+bitwise promise for all vector means or transcendental operations.
+
+#### Paired results against `50ae6b2`
+
+The timed region begins with NumPy inputs and includes dispatch, upload,
+device execution, NumPy download and device synchronization. It excludes
+source migration, function capture, process startup, IPC and comparison.
+Workers alternated order on each of four CPUs. Each of eight blocks
+discarded one call then timed six. Each row's speedup is the median of
+paired block ratios (baseline divided by candidate). The geometric mean
+weights rows equally. The final column divides the sums of per-row median
+times. Neither aggregate models an application's production call mix.
+
+| Scope | Inputs | Geometric mean | Ratio of sums |
+| --- | ---: | ---: | ---: |
+| All | 513 | 1.069× | 1.065× |
+| Original drivers | 70 | 1.035× | 1.011× |
+| Scaled | 443 | 1.075× | 1.072× |
+| Changed plans | 48 | 1.786× | 1.787× |
+| Unchanged plans | 465 | 1.014× | 1.027× |
+| R0272, real power | 15 | 1.115× | 1.121× |
+| R0463, percentage error | 13 | 1.534× | 1.422× |
+| R0561, normalization | 16 | 3.497× | 3.083× |
+
+An additional run with an independent pair of workers yielded 1.066×
+overall, 1.030× on original inputs and 1.786× on changed plans. Both runs
+had 30 rows below 0.95×, all on unchanged plans. Only three repeated in
+both runs. The 48 changed plans include six inputs from the related
+one-dimensional R0271. A same-process ablation disabled only the three
+new choices before planning. Geometric means on matching rows were
+1.050× for R0272 (13), 1.565× for R0463 (13) and 3.468× for R0561 (16).
+Some power shapes were close to break-even, down to 0.972×.
+
+#### R0272 and the cost of transfers
+
+The original R0272 driver uses a 4 × 4 matrix. The earlier regression
+occurred on a scaled 1,601 × 127 matrix (813,308 bytes each way).
+Host transfer latency varied with source alignment, CPU and process.
+An extra host copy through pinned memory increased latency in the
+staging experiment. With the same buffer and process, replacing only
+the two vector instructions by a multiply took 336.5 µs against 328.4 µs.
+The dedicated route with private output reuse took 322.8 µs. The first
+sweep at 1,048,576 elements regressed, and a second sweep disagreed.
+The cost policy therefore retains the previous route beyond 1 MiB.
+
+The two full sweeps gave 1.044× and 1.061× on the affected shape.
+In the first of those, separately aggregated medians were 401.3 and
+426.4 µs, reversing the paired comparison. A separate same-process
+comparison gave 1.060× with medians of 402.5 and 376.1 µs. A three-build
+comparison gave 1.165× against `8dd062d` and 1.042× against `50ae6b2`.
+That experiment also showed substantial process effects on large arrays
+even when the plan was unchanged.
+
+A final retest reversed process startup order. For each of eight input
+offsets and four CPUs it ran four blocks in ABBA or BAAB order, with
+ten timed calls per block. On the affected R0272 shape the median paired
+speedup was 1.024× and the ratio of sums was 1.032×. The candidate won
+19 of 32 blocks. Eleven blocks were below 0.95×. The earlier 0.879×
+regression did not repeat in aggregate, but some transfer conditions
+still favored the baseline. The three unchanged rows below 0.95× in both
+full sweeps retested at 0.9995× (R0188 original), 0.988× (R0221,
+3,073 × 129) and 0.983× (R0443, 255 × 127) by median paired ratio.
+
+#### Device evidence and failure checks
+
+A separate msprof trace repeated four calls 21 times without downloads.
+The calls were R0463 at 8,193 elements, R0272 at 1,601 × 127 and R0561
+at lengths 8,192 and 8,193. Per sequence, task counts changed from
+3 + 1 + 6 + 6 to 2 + 1 + 1 + 3. Stream synchronizations fell from
+11 to 4 and memcpy calls from 5 to 4. The median sum of device task
+durations after five warm-ups **increased** from 28.05 to 37.62 µs.
+Fewer host calls and synchronizations explain the practical benefit.
+One plan can still require several device launches.
+
+Additional checks covered 351 executions with changed inputs on host,
+device or both, 400 vector accuracy checks, 756 matrix checks per
+precision mode, 540 ordered comparisons and 456 boundary checks.
+All 15,288 CPU partition comparisons retained the prior generic schedule
+before specialization. Injected wrong values, shapes, dtypes, stale or
+modified inputs, missing records and altered timing or hit counts were
+rejected. The default build continues to disable experimental fusion.
+
+### Historical shared uploads and multi-group execution at `50ae6b2`
 
 The changes below require `ASNUMPY_910_COST=1`. The same migrated Python
 functions run on both builds. No input values or addresses enter the plan
