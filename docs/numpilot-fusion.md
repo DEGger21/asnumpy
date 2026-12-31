@@ -17,7 +17,7 @@ git -C ../numpilot-demo checkout --detach b569ed06990be66dee43220d70a8c810ec1598
 export PYTHONPATH="$PWD/../numpilot-demo:${PYTHONPATH:-}"
 CMAKE_ARGS="-DASNUMPY_ENABLE_FUSION=ON" python -m pip install .
 python examples/numpilot_fusion.py
-python -m pytest -q tests/asnumpy_tests/test_fusion.py tests/asnumpy_tests/test_var.py
+python -m pytest -q tests/asnumpy_tests/test_fusion.py tests/asnumpy_tests/test_fusion_tile.py tests/asnumpy_tests/test_var.py
 python examples/benchmark_numpilot_fusion.py --output measurements.json
 ```
 
@@ -59,7 +59,7 @@ because this version of NumPilot predates `ap.var`. The implementation accepts
 real inputs, integer `ddof` and a floating-point result dtype. It does not
 support `out`, complex inputs or masked reductions.
 
-A vector group accepts up to three nonempty, dense, 32-byte-aligned FP32
+The original vector group accepts up to three nonempty, dense, 32-byte-aligned FP32
 arrays of at most 2²⁸ elements. Matrix inputs can reuse last-axis vectors.
 Unsupported functions remain eager. Device errors propagate without replay.
 
@@ -203,8 +203,8 @@ syntax. The compiler checks exact shapes before choosing a reduction.
 For a device operand, a single native call checks layout, alignment,
 element count, dtype and device support and returns the shape. These
 checks run on every invocation, including cache hits. The native launch
-still validates its operands. Uploaded host arrays are checked after
-conversion. Private partials and statistics use aligned pool buffers
+still validates its operands. Host inputs are checked before a direct
+upload or after conversion on the older path. Private partials and statistics use aligned pool buffers
 whose lifetime extends through stream synchronization.
 
 ```mermaid
@@ -221,7 +221,12 @@ flowchart TD
     G -->|Yes| H["One statistics core per column"]
     H --> I["Apply mean and scale in parallel row tiles"]
     G -->|No| J["Single kernel with vector stripes"]
-    B -->|Other| K["Existing stable, vector or eager path"]
+    B -->|Other| K{"Selected multi-step vector graph fits a tile?"}
+    K -->|Yes| N["Allocate slots and retain row invariants"]
+    N --> O["Check live inputs and stage host arrays"]
+    O -->|Ready| P["Launch one vector tile program"]
+    O -->|Declined| Q["Execute the original partition"]
+    K -->|No| R["Stable, single-program, partitioned or eager path"]
 ```
 
 The original 910 calibration covered 100 normalization shapes and 50
@@ -302,7 +307,177 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
-### Short losses and ordered columns on Ascend 910
+### Shared uploads and multi-group execution on Ascend 910
+
+The changes below require `ASNUMPY_910_COST=1`. The same migrated Python
+functions run on both builds. No input values or addresses enter the plan
+cache. A cache hit still validates operands and reads their current data.
+
+#### Upload and execution rules
+
+* For an eligible single program with NumPilot input guards, a native
+  binding accepts C-contiguous FP32 NumPy arrays together with supported
+  device arrays. Within one call, repeated references to the same host
+  object share a copy. Different views remain distinct. Host inputs use
+  32-byte-aligned slices in a temporary pool allocation. When multiple
+  distinct inputs fit in 128 KiB including padding, one packed copy moves
+  them to the device. Larger batches copy directly to their own slices.
+  Batches over 64 MiB and unsupported layouts decline this fast path.
+* For an already selected multi-step partition, the compiler checks
+  whether the whole expression fits a vector tile. This check allows up
+  to five arrays, four scalar constants, 16 vector instructions and 16
+  local slots. It excludes reductions. The compiler computes last uses
+  at planning time. A slot can be reused after its final consumer, never
+  as a destination aliasing a current operand. The native binding checks
+  bytecode, shape compatibility and the invariant prefix before launch.
+* Equal-shaped arrays flatten into 2048-element tiles. With a broadcast
+  row, each active core loads its stripe once and computes the row-only
+  prefix once. Temporary results stay in the unified buffer for the
+  remaining operations. For widths 2049–4096, two cores split each row
+  into nearly equal stripes. Wider broadcasts retain the old partition.
+  Dense and broadcast paths use at most 32 vector cores. The extra
+  shaping rules are heuristics on top of the existing partition model.
+* `fusion_plan()` reports `vector_tile`, the number of original groups,
+  the invariant operation count and the local slot count for this route.
+  When the binding declines, execution uses the previous plan. A device
+  error after launch propagates without a second execution. Temporary
+  buffers live through synchronization. To disable this experiment, unset
+  `ASNUMPY_910_COST` and compile the original function again.
+
+#### Validation
+
+Both precision policies replayed 59 realworld-v2 drivers, including
+59 original inputs and 376 scaled inputs per policy. The 355 earlier
+inputs kept their source, migration and input hashes and output contracts.
+The additions comprise eight control programs with four inputs each and
+12 more shapes for each of four broadcast programs. Of 435 inputs, 292
+had a nonempty plan and 143 took the expected eager route. Eager here
+describes AsNumpy dispatch and does not identify the execution device.
+
+Eager and compiled results passed against NumPy with `rtol=5e-5` and
+`atol=5e-6`. Shape and dtype matched directly for 219 inputs. Another
+216 reductions used the previously reviewed singleton output convention,
+including 40 Python float results compared after widening the migrated
+FP32 scalar. The reference was never rounded down.
+
+A separate run changed the data at fixed host addresses for nine drivers
+and eight new shapes each, also checking mixed device and host arguments,
+reversed views and the lifetime of earlier outputs. A CPU check compared
+15,288 planner decisions with the previous build before coalescing. It
+symbolically replayed 3,088 joined programs twice, including 841 with an
+invariant prefix. These symbolic checks do not count as device runs.
+
+For column normalization, stable mode passed 756 cases against the FP64
+reference and ordered mode passed the same 756 against NumPy FP32. In
+each direction 220 cases failed the other reference. The modes answer
+different numerical questions. Ordered execution also passed 540 paired
+checks and 456 boundary checks.
+
+#### Paired timing against `8dd062d`
+
+Both complete builds used separate processes on the same 910. Timed
+calls include the migrated function with host inputs, upload, dispatch,
+device work, result download and a device synchronization. They exclude
+migration, compilation, first-call planning and numerical checks. The
+ordered FP32 policy was enabled for these comparisons. The two versions
+received matching input bytes in alternating order. Each ratio uses
+the median time of the previous build divided by the median time of the
+current build for that input. The total ratio divides the sums of these
+medians, giving each input one invocation. No production frequency
+distribution was available.
+
+The full paired run used eight blocks of ten measured calls per input
+and version, discarding the first call of each block. Each pair ran on
+the same CPU, rotating among four CPUs and reversing order. Each row
+below is a subset of the full run. Rows overlap.
+
+| Inputs | Count | Median ratio | Total ratio | Faster | More than 5% slower |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All | 435 | 1.130× | 1.128× | 352 | 24 |
+| Original | 59 | 1.032× | 1.088× | 43 | 8 |
+| Scaled | 376 | 1.145× | 1.133× | 309 | 16 |
+| Nonempty plans | 292 | 1.252× | 1.247× | 264 | 11 |
+| Either new binding | 256 | 1.279× | 1.309× | 244 | 4 |
+| Single-program upload | 172 | 1.231× | 1.159× | 161 | 4 |
+| Vector tile | 84 | 1.668× | 1.542× | 83 | 0 |
+| Unchanged fusion route | 36 | 1.004× | 1.013× | 20 | 7 |
+| Eager controls | 143 | 1.005× | 1.005× | 88 | 13 |
+| Previously multi-step | 93 | 1.602× | 1.459× | 87 | 4 |
+| Still multi-step | 9 | 0.972× | 0.961× | 4 | 4 |
+
+An independent untimed pass ran each input three times per version.
+It checked the actual successful binding returns, the plan and per-call
+counter changes. The new build recorded 516 single-program uploads,
+252 vector tiles, 108 other planned calls and 429 eager controls. The old
+build had zero hits on either new binding. Among the original inputs,
+19 used the new bindings and 18 of those were faster. The remaining
+multi-step cases involve reductions in R0463 and R0561.
+
+The 84 joined inputs span four expressions (R0174, R0221, R0251 and
+R0384). To check sensitivity to scheduling, two other paired runs covered
+all 292 nonempty plans. The first used four warmups and 18 alternating
+calls. The second reversed process startup order and used eight blocks
+of ten after warmup. A further matched-CPU run used 16 blocks of ten for
+124 inputs, including all 93 previously multi-step inputs, two MAE shapes
+and every input over 5% slower in either run.
+
+| Joined inputs only | Median ratio | Total ratio | Faster out of 84 | More than 5% slower |
+| --- | ---: | ---: | ---: | ---: |
+| Alternating calls | 1.687× | 1.505× | 82 | 2 |
+| Reversed startup, blocks | 1.538× | 1.515× | 83 | 1 |
+| Targeted matched CPUs | 1.653× | 1.477× | 80 | 4 |
+
+The MAE driver R0321 reached 1.20× at `64 × 17` and 1.28× at
+`255 × 127` in the full paired run. The corresponding targeted retest
+gave 1.33× and 1.23×. In a first prototype, broadcasts stopped at 2048
+columns and packing stopped at 256 KiB. R0251 at `33 × 2049` regressed
+by more than 5% in all four measurements of that prototype. The revised
+two-stripe path gave 1.67× in the full paired run.
+
+#### Device trace and attribution
+
+A separate msprof trace covered R0174, R0221 and R0384 at `64 × 17`,
+`255 × 127` and `32 × 2048`. It ran each input 21 times without output
+download. The counts below include all iterations. Across the nine inputs
+the median ratio of summed device task durations per call was 1.80×
+after discarding the first five iterations.
+
+| Observed count | Previous | Current |
+| --- | ---: | ---: |
+| Vector kernel tasks | 441 | 189 |
+| `aclrtMemcpy` | 819 | 567 |
+| `aclrtSynchronizeStream` | 1260 | 189 |
+
+A separate experiment kept the native build fixed. Across four programs
+and four shapes, comparing explicit per-input conversion with the new
+upload path gave a median ratio of 1.13×. With resident inputs, comparing
+separate groups with the joined tile gave 1.68×. Both comparisons included
+result download and improved all 16 inputs. These comparisons have different
+baselines, so their ratios cannot be multiplied to predict program speed.
+
+#### Boundary checks and remaining regressions
+
+On a separate 54-input diagnostic sweep, two independent processes ran
+the previous build alongside the initial prototype and revised build.
+Every process occupied each timing position on each CPU. The median
+absolute difference of the A/A ratios from 1 was 3.6%. For four broadcast
+drivers at `33 × 2049`, `33 × 4095` and `33 × 4096`, median ratios against
+the first baseline were 1.39×, 1.46× and 1.47×. At `33 × 4097` the
+previous grouping resumed and the ratio was 0.99×. Across five matrix
+losses at `255 × 127` the revised build gave 1.11× against the prototype.
+This diagnostic sweep is separate from the 435-input replay.
+
+Seven inputs were over 5% slower in all four comparisons. Two independent
+restarts reversed the worker launch order and repeated each of those
+inputs. Only R0272 (MFCC magnitude squared, `1601 × 127`) stayed more than
+5% slower in all six comparisons. In the full run it took 354.1 µs versus
+311.2 µs previously. Within the current build, enabling the new upload
+binding took 511.7 µs versus 547.1 µs with it disabled in the same process.
+The within-build test did not reproduce the direction of the cross-build
+regression. Its cause remains open. These measurements support keeping
+the new scheduling rules opt-in.
+
+### Historical short losses and ordered columns at `8dd062d`
 
 The replay covers 51 realworld-v2 programs with 51 original inputs and
 304 generated inputs. In both precision policies all 355 inputs passed

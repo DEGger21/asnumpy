@@ -219,7 +219,56 @@ REVIEWED = {
         "5fec770e1dfedc43233c69a24b406dec99378640f9198c4edd2a5e293d97b433",
         "be155f05a1f53c9f878778ae85ab195463b6cc489b0096a81a1d36b7552619fb",
     ),
+    # Negative controls for clamps, non-mean reductions and rounding.
+    "R0011": (
+        "113044aaecd40a40f3baa950c78983b2b3a88e2fdffe982eaf6d0d673342dc45",
+        "83cadf45bb78ece8708e11b47da030b4ae44519e8c34cdec0873e281cf02b25c",
+    ),
+    "R0015": (
+        "bd598761ebea94cadae0ea71d3491c5688a62d33dec2d606437e1a4b32453b12",
+        "ea1d89037e7cf51334d1179d5425b9ff43dbe2c1c71dd30f12dbf2620e3ed5c3",
+    ),
+    "R0019": (
+        "b89b18150227c34bc68aebd0b14158a0d4259da9282901f4d9ba67f07e7c1d66",
+        "e2b874557bd7f17db049d4b90cfc8e643ad0daa6dbe59970aae5a8dc4eb2ca8a",
+    ),
+    "R0021": (
+        "a19d8e213f4458be585676b0a99df87444e70db88e7296df845ed07b56feccd1",
+        "1da1f12af77fbbc5134108fb002a6bb5d9a851696cd4a937b39030c2914510c3",
+    ),
+    "R0253": (
+        "0f7625f9532dae26187ca6e19307fb8841a83137cffc62cfca1f7948441c23ad",
+        "f37d1badfdf053897702dc4f3814281c5e893ec2cd8dc38f68babfba49b17078",
+    ),
+    "R0265": (
+        "0517dc6424b0b8f8cb535a4647c1eb0e9afd9fbdc185d2da284be15a31e92108",
+        "b802a261b60dc4b66d5787da8ec79505887fe6d02fb820fe118f2330d554a98f",
+    ),
+    "R0443": (
+        "dd917b218920d624afcc0bf06aba5586f92954b6de4a89ae152453774c19703f",
+        "2483dc1e39b84f13954ecde2f4c24599b5f350041e12acb3ab5bc325e2baaab1",
+    ),
+    "R0490": (
+        "04f132092df04fe6652f4590105c83661ba5d49483894b0cbe11d616c4dc6d4a",
+        "c83e6acb8f5c922cd2bdde5287e2bc733eb248d2518b829cdfc4d5367e77df78",
+    ),
 }
+UPLOAD_CONTROLS = ("R0011", "R0015", "R0019", "R0021", "R0253", "R0265", "R0443", "R0490")
+# Include partial rows, one full tile and the first two-stripe width.
+TILE_SWEEP = (
+    (1, 17),
+    (33, 7),
+    (63, 31),
+    (64, 17),
+    (255, 127),
+    (129, 255),
+    (257, 257),
+    (4097, 9),
+    (8191, 33),
+    (31, 2047),
+    (32, 2048),
+    (33, 2049),
+)
 DISTANCE_MATRICES = ("R0126", "R0479", "R0483")
 DISTANCE_VECTORS = ("R0125", "R0499", "R0478", "R0482", "R0435")
 SHORT_LOSSES = (
@@ -272,6 +321,7 @@ FALLBACK_CONTROLS = (
     "R0497",
     *MATRIX_CONTROLS,
     *VECTOR_CONTROLS,
+    *UPLOAD_CONTROLS,
     *TALL_CONTROLS,
     *DISTANCE_MATRICES,
     *DISTANCE_VECTORS,
@@ -283,6 +333,10 @@ VECTOR_SWEEP = ((2047,), (2048,), (2049,))
 
 
 def _shapes(case):
+    if case in UPLOAD_CONTROLS:
+        if case in ("R0253", "R0443"):
+            return ((64, 17), (255, 127), (33, 2049))
+        return VECTOR_SWEEP
     if case in DISTANCE_MATRICES:
         return ((64, 17), (255, 127), (4096, 33))
     if case in DISTANCE_VECTORS:
@@ -292,7 +346,7 @@ def _shapes(case):
     if case in MATRIX_LOSSES:
         return ((256, 256), (4096, 256), *MATRIX_SWEEP, *TALL, (65536, 1), *SHORT_LOSSES)
     if case in MATRIX_CASES:
-        return ((256, 256), (4096, 256), *MATRIX_EXTRA, *MATRIX_SWEEP)
+        return ((256, 256), (4096, 256), *MATRIX_EXTRA, *MATRIX_SWEEP, *TILE_SWEEP)
     if case in MATRIX_CONTROLS:
         return ((256, 256), (4096, 256), MATRIX_SWEEP[0])
     if case in VECTOR_CONTROLS:
@@ -385,16 +439,20 @@ def data(case, initial):
                 or (case in ("R0174", "R0188", "R0471") and k == 1)
             )
             values = rng.uniform(0.25 if positive else -1, 1, size=shape[-x.ndim :])
-            if case == "R0492":
+            if case in ("R0490", "R0492"):
                 # Keep exp(-sum(x**2)) away from underflow as the vector grows.
                 values /= np.sqrt(values.size)
-            if case in ("R0012", "R0016") and k:
+            if case == "R0253":
+                values = np.abs(values) if k == 0 else rng.integers(1, 10, size=values.shape)
+            if case in ("R0011", "R0012", "R0015", "R0016", "R0443") and k:
                 # Keep the lower and upper clipping bounds in order.
                 values = np.abs(values) * (-1 if k == 1 else 1)
             xs.append(values.astype("f"))
         label = (
             str(np.prod(shape))
-            if j < 2 and case not in (*TALL_CONTROLS, *DISTANCE_MATRICES, *DISTANCE_VECTORS)
+            if j < 2
+            and case
+            not in (*UPLOAD_CONTROLS, *TALL_CONTROLS, *DISTANCE_MATRICES, *DISTANCE_VECTORS)
             else "extra-" + "x".join(map(str, shape))
         )
         yield label, xs
