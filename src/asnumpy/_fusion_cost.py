@@ -11,6 +11,15 @@ def _ceil(n, d):
     return (n + d - 1) // d
 
 
+def vector_tile(shape, inputs):
+    """Allow at most two stripes per broadcast row, one register per stripe."""
+    if all(s == shape for s in inputs):
+        return True
+    if len(shape) != 2 or shape[1] > 4096:
+        return False
+    return all(s in (shape, (shape[1],), (1, shape[1])) for s in inputs)
+
+
 def parallel_columns(rows, cols):
     """Choose between a single vector stripe kernel and two ordered kernels."""
     # Each column reads the whole tile. Packed stripes below eight

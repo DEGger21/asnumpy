@@ -45,6 +45,7 @@ _OPS = dict(
     )
 )
 _UPLOAD = ndarray.from_numpy
+_PAIR = getattr(_core, "_fused_pair", None)
 _ROW_MEAN = (True, 1)
 _BINARY = {ast.Add: "add", ast.Sub: "subtract", ast.Mult: "multiply", ast.Div: "divide"}
 
@@ -923,6 +924,67 @@ def _greedy(graph, shapes):
     return tuple(steps)
 
 
+class _Tile(NamedTuple):
+    inputs: tuple
+    code: tuple
+    constants: tuple
+    prefix: int
+
+
+def _tile_program(graph, shapes):
+    """Join pure vector partitions, keeping row invariants live across tiles."""
+    nodes = graph.nodes
+    if graph.arity > 5 or len(nodes) > graph.arity + 20:
+        return None
+    body = range(graph.arity, len(nodes))
+    if any(nodes[i].op != "full" and nodes[i].op not in _VECTOR for i in body):
+        return None
+    # Prefer the matrix even when it contains a single row.
+    arrays = sorted(
+        range(graph.arity), key=lambda i: (len(shapes[i]), math.prod(shapes[i])), reverse=True
+    )
+    shape = shapes[arrays[0]]
+    if not _fusion_cost.vector_tile(shape, shapes):
+        return None
+    const = [i for i in body if nodes[i].op == "full"]
+    if len(const) > 4 or len(nodes) - len(const) - graph.arity > 16:
+        return None
+    if any(len(nodes[i].attr[0]) > len(shape) for i in const):
+        return None
+
+    repeated = {i for i in arrays if shapes[i] != shape}
+    invariant = repeated.union(const)
+    prefix, varying = [], []
+    for i in body:
+        if i in const:
+            continue
+        if repeated and all(j in invariant for j in nodes[i].args):
+            invariant.add(i)
+            prefix.append(i)
+        else:
+            varying.append(i)
+    if not varying or varying[-1] != len(nodes) - 1:
+        return None
+    order = prefix + varying
+    # The CPU schedules last uses once. The device never overwrites the
+    # sources of the current instruction or a value used in another row.
+    last = {arg: i for i in order for arg in nodes[i].args}
+    slots = {arg: i for i, arg in enumerate(arrays + const)}
+    free = list(range(15, len(slots) - 1, -1))
+    code = []
+    for i in order:
+        if not free:
+            return None
+        op, args, _ = nodes[i]
+        dst = slots[i] = free.pop()
+        code.append(_VECTOR.index(op) | slots[args[0]] << 4 | slots[args[-1]] << 8 | dst << 12)
+        for arg in dict.fromkeys(args):
+            if arg >= graph.arity and arg not in invariant and last[arg] == i:
+                free.append(slots.pop(arg))
+    constants = tuple(float.fromhex(nodes[i].attr[1]) for i in const)
+    return _Tile(tuple(arrays), tuple(code), constants, len(prefix))
+
+
 def _execute(graph, steps, inputs):
     values = list(inputs) + [None] * (len(graph.nodes) - len(inputs))
     for step in steps:
@@ -989,17 +1051,20 @@ def compile(fn):
     ops = {node.op for node in graph.nodes if node.op not in ("arg", "unit")} if graph else set()
     counters = {"fused": 0, "fallback": 0}
     latest = ()
+    latest_tile = None
 
     templates = _template_cache(graph)
 
     @functools.lru_cache(maxsize=64)
     def plan(shapes):
         try:
-            return _schedule(
+            steps = _schedule(
                 graph, shapes, stable=stable, cost=cost, templates=templates, numpy_fp32=numpy_fp32
             )
+            tile = _tile_program(graph, shapes) if cost and len(steps) > 1 else None
+            return steps, tile
         except ValueError:
-            return ()
+            return (), None
 
     def checked_shapes(args):
         if len(args) != graph.arity or fn.__code__ is not code:
@@ -1035,8 +1100,9 @@ def compile(fn):
 
     @functools.wraps(fn)
     def run(*args, **kwargs):
-        nonlocal latest
+        nonlocal latest, latest_tile
         latest = ()
+        latest_tile = None
         if (
             graph
             and not kwargs
@@ -1044,9 +1110,43 @@ def compile(fn):
             and hasattr(_core, "_fusion_shape")
         ):
             shapes = checked_shapes(args)
-            steps = plan(shapes) if shapes is not None else ()
+            steps, tile = plan(shapes) if shapes is not None else ((), None)
             if steps:
                 single = steps[0]
+                if cost and (not graph.upload or ndarray.from_numpy == _UPLOAD):
+                    raw = None
+                    if tile and hasattr(_core, "_vector_tile"):
+                        raw = _core._vector_tile(
+                            tuple(args[i] for i in tile.inputs),
+                            tile.code,
+                            tile.constants,
+                            tile.prefix,
+                        )
+                    elif (
+                        len(steps) == 1
+                        and single.program
+                        and graph.upload
+                        and any(type(v) is np.ndarray for v in args)
+                        and hasattr(_core, "_upload_program")
+                        and getattr(_core, "_fused_pair", None) is _PAIR
+                    ):
+                        reduce = (
+                            single.reduce
+                            if single.matrix_scale is None
+                            else int(single.ops[-1] == "sqrt")
+                        )
+                        raw = _core._upload_program(
+                            tuple(args[i] for i in single.inputs),
+                            single.program,
+                            single.constants,
+                            reduce,
+                            single.matrix_scale,
+                        )
+                    if raw is not None:
+                        result = ndarray(raw)
+                        latest, latest_tile = steps, tile
+                        counters["fused"] += 1
+                        return result
                 if (
                     graph.upload
                     and single.tiling
@@ -1076,6 +1176,18 @@ def compile(fn):
         return fn(*args, **kwargs)
 
     def describe():
+        if latest_tile:
+            return [
+                {
+                    "output": latest[-1].output,
+                    "inputs": latest_tile.inputs,
+                    "ops": tuple(n.op for n in graph.nodes[graph.arity :] if n.op != "full"),
+                    "kind": "vector_tile",
+                    "groups": len(latest),
+                    "row_ops": latest_tile.prefix,
+                    "slots": max(x >> 12 for x in latest_tile.code) + 1,
+                }
+            ]
         result = []
         for s in latest:
             if s.matrix_scale is not None:

@@ -16,9 +16,11 @@
 
 #include <asnumpy/utils/device_memory_pool.hpp>
 #include <asnumpy/utils/npu_array.hpp>
+#include <asnumpy/utils/status_handler.hpp>
 #include <acl/acl.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -28,6 +30,8 @@
 #include <utility>
 #include <vector>
 
+extern "C" int AsNumpyLaunchTile(void**, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const float*,
+                                 uint32_t, uint32_t, const uint64_t*);
 extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t);
 extern "C" uint32_t AsNumpyMatrixWorkspace(uint32_t, uint32_t);
@@ -71,7 +75,99 @@ py::object FusionShape(const NPUArray& x) {
     return shape;
 }
 
-bool Broadcastable(const NPUArray& x, const NPUArray& v) {
+// A call owns its uploads. Reuse identical Python objects only within this
+// invocation, never by address across calls (NumPy inputs can be mutated).
+struct DenseInput {
+    std::vector<int64_t> shape;
+    size_t tensorSize = 0;
+    void* ptr = nullptr;
+    void* device_address() const { return ptr; }
+};
+
+bool SupportsArray(const DenseInput& x) { return x.ptr && reinterpret_cast<uintptr_t>(x.ptr) % 32 == 0; }
+
+struct Inputs {
+    static constexpr size_t Limit = 5;
+    static constexpr size_t MaxBytes = 64 * 1024 * 1024;
+    static constexpr size_t PackBytes = 128 * 1024;
+    DenseInput values[Limit];
+    std::optional<DeviceBuffer> storage;
+
+    bool Read(const py::tuple& args) {
+        if (args.empty() || args.size() > Limit || !Is910B())
+            return false;
+        size_t offsets[Limit]{};
+        const void* sources[Limit]{};
+        size_t bytes = 0;
+        size_t copies = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            auto& v = values[i];
+            if (py::isinstance<NPUArray>(args[i])) {
+                const auto& input = args[i].cast<const NPUArray&>();
+                if (!SupportsArray(input))
+                    return false;
+                v = {input.shape, input.tensorSize, input.device_address()};
+                continue;
+            }
+            if (!py::isinstance<py::array>(args[i]))
+                return false;
+            auto a = py::reinterpret_borrow<py::array>(args[i]);
+            if (!a.dtype().is(py::dtype::of<float>()) || !a.ndim() || !(a.flags() & py::array::c_style))
+                return false;
+            size_t size = 1;
+            for (py::ssize_t j = 0; j < a.ndim(); ++j) {
+                if (a.shape(j) <= 0 || static_cast<size_t>(a.shape(j)) > (1u << 28) / size)
+                    return false;
+                size *= a.shape(j);
+                v.shape.push_back(a.shape(j));
+            }
+            v.tensorSize = size;
+            size_t j = 0;
+            while (j < i && args[j].ptr() != a.ptr())
+                ++j;
+            if (j < i) {
+                offsets[i] = offsets[j];
+                continue;
+            }
+            offsets[i] = bytes;
+            bytes += (size * sizeof(float) + 31) & ~size_t(31);
+            if (bytes > MaxBytes)
+                return false;
+            sources[i] = a.data();
+            ++copies;
+        }
+        if (!bytes)
+            return true;
+        storage.emplace(asnumpy::DeviceMemoryPool::Allocate(bytes), bytes);
+        auto* base = static_cast<uint8_t*>(storage->data());
+        if (!base || reinterpret_cast<uintptr_t>(base) % 32)
+            return false;
+        // Small operands share one synchronous H2D transfer. Large ones
+        // go straight to their slices without a second host-side copy.
+        std::vector<uint8_t> packed;
+        if (copies > 1 && bytes <= PackBytes)
+            packed.resize(bytes);
+        for (size_t i = 0; i < args.size(); ++i) {
+            auto& v = values[i];
+            if (v.ptr)
+                continue;
+            v.ptr = base + offsets[i];
+            if (!sources[i])
+                continue;
+            const size_t length = v.tensorSize * sizeof(float);
+            if (packed.empty()) {
+                ACL_RT_CHECK(aclrtMemcpy(v.ptr, length, sources[i], length, ACL_MEMCPY_HOST_TO_DEVICE), "aclrtMemcpy");
+            } else {
+                std::memcpy(packed.data() + offsets[i], sources[i], length);
+            }
+        }
+        if (!packed.empty())
+            ACL_RT_CHECK(aclrtMemcpy(base, bytes, packed.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE), "aclrtMemcpy");
+        return true;
+    }
+};
+
+template <typename Array> bool Broadcastable(const Array& x, const Array& v) {
     if (v.shape == x.shape)
         return true;
     return x.shape.size() == 2 && v.shape.back() == x.shape.back() &&
@@ -87,9 +183,9 @@ py::object Finish(int rc, NPUArray&& result) {
 
 // Each instruction names an opcode and two already-initialized registers.
 // Validate the entire program here even when bypassing the Python graph planner.
-py::object DispatchProgram(const NPUArray& x, const NPUArray& a, const NPUArray& b,
-                           const std::vector<uint16_t>& instructions, std::vector<float> scalars, uint32_t reduce,
-                           std::optional<float> matrixScale) {
+template <typename Array>
+py::object DispatchProgram(const Array& x, const Array& a, const Array& b, const std::vector<uint16_t>& instructions,
+                           std::vector<float> scalars, uint32_t reduce, std::optional<float> matrixScale) {
     if (instructions.empty() || instructions.size() > 8 || scalars.size() > 3 || reduce > 2 ||
         (!matrixScale && reduce && x.shape.size() != 1) || !SupportsArray(x) || !SupportsArray(a) ||
         !SupportsArray(b) || !Broadcastable(x, a) || !Broadcastable(x, b) || !Is910B()) {
@@ -151,6 +247,69 @@ py::object DispatchProgram(const NPUArray& x, const NPUArray& a, const NPUArray&
         AsNumpyLaunchProgram(x.device_address(), a.device_address(), b.device_address(), result.device_address(),
                              reduce ? parts->device_address() : nullptr, n, width, repeat, mask, instructions.size(),
                              words[0], words[1], scalars[0], scalars[1], scalars[2], reduce);
+    return Finish(rc, std::move(result));
+}
+
+// Run a single group from guarded host operands without materializing
+// temporary tensor descriptors. The same bytecode checks apply to both ABIs.
+py::object UploadProgram(const py::tuple& args, const std::vector<uint16_t>& code, std::vector<float> scalars,
+                         uint32_t reduce, std::optional<float> scale) {
+    Inputs batch;
+    if (args.size() > 3 || !batch.Read(args))
+        return py::none();
+    const auto* v = batch.values;
+    return DispatchProgram(v[0], v[args.size() > 1 ? 1 : 0], v[args.size() > 2 ? 2 : 0], code, std::move(scalars),
+                           reduce, scale);
+}
+
+py::object VectorTile(const py::tuple& args, const std::vector<uint16_t>& code, std::vector<float> scalars,
+                      uint32_t prefix) {
+    Inputs batch;
+    if (code.empty() || code.size() > 16 || scalars.size() > 4 || prefix >= code.size() || !batch.Read(args))
+        return py::none();
+    const auto& x = batch.values[0];
+    void* ptrs[Inputs::Limit];
+    uint32_t broadcast = 0;
+    for (size_t i = 0; i < Inputs::Limit; ++i) {
+        const auto& v = batch.values[i < args.size() ? i : 0];
+        if (!Broadcastable(x, v))
+            return py::none();
+        if (v.shape != x.shape)
+            broadcast |= 1u << i;
+        ptrs[i] = v.ptr;
+    }
+    if (broadcast && x.shape.back() > 4096)
+        return py::none();
+
+    // Low registers hold arrays and constants. Prefix destinations must
+    // be row invariant and remain live across all iterations of a core.
+    const uint32_t count = scalars.size();
+    const uint32_t arrays = (1u << args.size()) - 1;
+    uint32_t reserved = (1u << (args.size() + count)) - 1;
+    uint32_t invariant = broadcast | (reserved ^ arrays);
+    uint32_t ready = reserved;
+    uint64_t words[4]{};
+    for (size_t i = 0; i < code.size(); ++i) {
+        const uint32_t inst = code[i];
+        const uint32_t src = (1u << ((inst >> 4) & 15)) | (1u << ((inst >> 8) & 15));
+        const uint32_t dst = 1u << (inst >> 12);
+        if ((inst & 15) > 8 || (src & ~ready) || (dst & (reserved | src)))
+            return py::none();
+        if (i < prefix) {
+            if (!broadcast || (src & ~invariant))
+                return py::none();
+            invariant |= dst;
+            reserved |= dst;
+        }
+        ready |= dst;
+        words[i / 4] |= static_cast<uint64_t>(inst) << (16 * (i % 4));
+    }
+    NPUArray result(x.shape, ACL_FLOAT);
+    if (!SupportsArray(result))
+        return py::none();
+    scalars.resize(4);
+    const int rc = AsNumpyLaunchTile(ptrs, result.device_address(), x.tensorSize, x.shape.back(), broadcast,
+                                     args.size(), count, scalars.data(), code.size(), prefix, words);
     return Finish(rc, std::move(result));
 }
 
@@ -248,6 +407,8 @@ void bind_fusion(pybind11::module_& module) {
     module.def("_fused_pair", &FusedPair);
     module.def("_fusion_program", &RunProgram);
     module.def("_matrix_mean_program", &MatrixMeanProgram);
+    module.def("_upload_program", &UploadProgram);
+    module.def("_vector_tile", &VectorTile);
     module.def("_fusion_shape", &FusionShape);
     module.def("_fusion_supported", [](const NPUArray& x) { return SupportsArray(x) && Is910B(); });
 }

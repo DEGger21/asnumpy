@@ -250,9 +250,13 @@ def test_shared_subexpressions_and_partition(fn):
         groups = run.fusion_plan()
         if fn is _normalized and os.getenv("ASNUMPY_910_STABLE") == "1":
             assert [g["kind"] for g in groups] == ["stable_column"]
+        elif fn is _long and os.getenv("ASNUMPY_910_COST") == "1":
+            assert [g["kind"] for g in groups] == ["vector_tile"]
+            assert groups[0]["groups"] >= 2
+            assert len(groups[0]["ops"]) == 11
         else:
             assert len(groups) >= 2
-        assert all(len(g["ops"]) <= 8 for g in groups)
+        assert all(len(g["ops"]) <= (16 if g["kind"] == "vector_tile" else 8) for g in groups)
         if fn is _normalized:
             assert sum(g["ops"].count("mean") for g in groups) == 2
             assert sum(g["ops"].count("subtract") for g in groups) == 1
