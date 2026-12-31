@@ -307,6 +307,110 @@ ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 \
   --warmup 10 --rounds 30 --output routing.json
 ```
 
+### Inverse trig, zenith angles and offline migration after `3468883`
+
+Following the [KDA](https://github.com/NVlabs/kda/tree/0fdb470214e5ffe2e299f7b915c5a637dbbbd1ce)
+workflow, extract the failure from a real call, test the kernel independently
+and replay the entire program. The mathematical reference is the original
+NumPy program. The timing baseline is the previous fusion build at
+`3468883`. Measurements below used a 910, CANN 9.2.1 and NumPy 2.2.6.
+
+#### Dispatch and numerical limits
+
+Build with `-DASNUMPY_ENABLE_FUSION=ON` to enable the experimental path.
+Public `arcsin`, `arccos` and `arctan` use an Ascend C kernel for supported
+dense, aligned FP32 AsNumpy arrays on 910. The default build and unsupported
+inputs retain the existing path. The kernel reduces the argument before
+evaluating an odd polynomial. Near +1, acos uses the half-angle result
+directly to avoid subtraction of nearly equal numbers.
+
+The unary change alone corrected 36 of 38 failing workloads. The remaining
+two were R0095 and R0096. Close to a pole, rounding an intermediate cosine
+by one ULP can change the angle substantially or cross the domain boundary.
+Two multiply-add variants rounded twice in the device probe. Compensated
+polynomial evaluation matched the local NumPy sine and cosine for all
+65,536 probe values. The final products and sum still round separately to
+FP32. There is no clipping. A separate comparison covered 1,545,486 angles
+including near-pole inputs and checked NaN locations. Other NumPy builds
+may use different trigonometric implementations.
+
+With `ASNUMPY_910_COST=1`, `ap.compile` recognizes the exact upload graph
+`arccos(cos(z)*cos(x)*cos(y) + sin(z)*sin(x))`. It requires three non-scalar,
+C-contiguous FP32 NumPy inputs of the same shape, 1 to 65,536 elements each,
+and finite angles of magnitude at most one radian. The host range check
+runs on every call, including reused buffers, and is timed. An ineligible
+call executes the original expression. Device inputs stay on device.
+
+#### Reproduce on a trusted realworld-v2 archive
+
+Use separate module roots for the old and new builds and a reviewed
+NumPilot-scientific checkout. Select one available 910, substitute available
+CPU IDs and use fresh output paths. Run from the candidate checkout.
+
+```bash
+export PYTHONPATH="/path/to/NumPilot-scientific:${PYTHONPATH:-}"
+export ASNUMPY_910_STABLE=1 ASNUMPY_910_COST=1 ASNUMPY_910_NUMPY_FP32=1
+archive=/path/to/numpilot-benchmark-realworld-v2.zip
+builds=(--baseline /path/to/old/module --candidate /path/to/new/module)
+python examples/evaluate_fusion_corpus.py "$archive" "${builds[@]}" \
+  --cpus 50 64 --rounds 3 --output corpus.json
+python examples/evaluate_fusion_offline.py "$archive" "${builds[@]}" \
+  --cpus 50 64 --rounds 6 --emit-dir migrated --output offline.json
+PYTHONPATH="/path/to/new/module:$PYTHONPATH" python migrated/R0027.py
+```
+
+The offline driver checks the archive, source and generated script hashes.
+It handles five reviewed programs using a restricted AST transformation
+without a model service. These cover angular distance (R0027), haversine
+(R0073, R0074) and tire friction (R0360, R0361). Each runs on its original
+input, a same-shape replacement and three additional shapes. A replay of
+the emitted scripts recorded 25 inverse trig launches. The two zenith
+programs recorded eight fused launches across their workload sets.
+
+#### Results and timing boundaries
+
+The FP32 unary sweep compared 13,297,479 outputs to FP64 results rounded to
+FP32, using `rtol=5e-5`, `atol=5e-6` and matching NaNs. The baseline had
+41,666 out-of-tolerance values and the candidate had zero. Observed maximum
+errors in ULP were 3 for asin, 1 for acos and 3 for atan.
+
+| Program set | Programs | Workloads | Both pass | Only candidate passes | Nonfinite NumPy reference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Existing tasks | 70 | 513 | 513 | 0 | 0 |
+| Extended corpus | 57 | 228 | 179 | 38 | 11 |
+| MAPE | 2 | 16 | 16 | 0 | 0 |
+| Offline additions | 5 | 25 | 17 | 8 | 0 |
+| Total | 134 | 782 | 725 | 46 | 11 |
+
+The evaluator labels a failure confined to the baseline `baseline_only`.
+Its `diagnostic_ratio` is excluded from speedups. Nonfinite NumPy references
+remain unresolved. The other 866 archive programs are outside this evaluation.
+
+For jointly passing workloads, the following are geometric means of
+baseline / candidate median wall times. Timing starts at host inputs and
+ends after synchronized output download. It includes transfers and runtime
+instrumentation and excludes compilation, initial planning, IPC and reference
+evaluation. Reversing CPU affinity order gave a second measurement.
+
+| Set | First | Reversed CPU order |
+| --- | ---: | ---: |
+| Extended corpus (179) | 1.029x | 1.014x |
+| MAPE (16) | 0.976x | 1.001x |
+| Offline additions (17) | 1.070x | 1.068x |
+
+On the original R0095 and R0096 inputs the first ratios were 8.11x and
+8.17x, including baseline logging overhead. The six scaled cases failed
+baseline accuracy. Across the 179 matched corpus cases, 24 first-run and
+60 repeat ratios fell below 0.95. On the separate 513-workload set the
+ordinary and pinned output policies gave 1.025x and 1.007x respectively,
+each compared with the same policy on the baseline.
+
+Device-only profiling used 25 launches per length and the median of the
+last 20. Atan averaged 1.353x geometrically across 12 matching lengths.
+Only one asin length and two acos lengths met baseline accuracy, too few
+to infer a general gain. At 1,048,576 elements asin took 27.34 microseconds
+versus 24.30 for the baseline, which missed tolerance on 18,270 values.
+
 ### Host transfer, reduction scheduling and direct migration after `51ae91f`
 
 This experiment follows the [KDA](https://github.com/NVlabs/kda/tree/0fdb470214e5ffe2e299f7b915c5a637dbbbd1ce)

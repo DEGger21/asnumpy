@@ -14,7 +14,13 @@
 # limitations under the License.
 # *****************************************************************************
 
-"""Check the remaining pinned NumPilot migrations, including multiple outputs."""
+"""Check pinned NumPilot migrations, including multiple outputs.
+
+Only pairs that both pass the NumPy oracle contribute speedups. When the
+candidate fixes an invalid baseline, retain the matched times and a separate
+diagnostic ratio to expose the cost of the fix. A wrong baseline cannot
+establish a speedup at equivalent accuracy.
+"""
 
 import argparse
 import ctypes
@@ -400,6 +406,11 @@ def download():
     return value.to_numpy()
 
 
+def snapshot(out):
+    hits = {k: v - counters[k] for k, v in fn.fusion_info().items()}
+    return out, b.fingerprint(inputs), fn.fusion_plan(), hits
+
+
 def observe(cpu, items=None, offset=0):
     global inputs, counters
     os.sched_setaffinity(0, {cpu})
@@ -409,23 +420,28 @@ def observe(cpu, items=None, offset=0):
     out = download()
     if sync():
         raise RuntimeError("Device synchronization failed")
-    hits = {k: v - counters[k] for k, v in fn.fusion_info().items()}
-    return out, b.fingerprint(inputs), fn.fusion_plan(), hits
+    return snapshot(out)
 
 
 def timed(cpu, n):
+    if n < 1:
+        raise ValueError("Expected a positive timing count")
     os.sched_setaffinity(0, {cpu})
     samples = []
-    for _ in range(n + 1):
+    for i in range(n + 1):
         t = time.perf_counter_ns()
         result = download()
         rc = sync()
         elapsed = time.perf_counter_ns() - t
         if rc or elapsed <= 0:
             raise RuntimeError("Invalid measurement")
-        samples.append(elapsed)
-        del result
-    return samples[1:]
+        if i:
+            samples.append(elapsed)
+        if i < n:
+            del result
+    # Check an actual timed result outside the timer. An extra untimed
+    # call could conceal stale output in this block.
+    return samples, snapshot(result)
 
 
 def judge(case, ref, reply, digest, count):
@@ -481,8 +497,8 @@ def evaluate(case, label, xs, oracle, pools, cpus, n, index):
         "status": status,
         "results": outcomes,
     }
-    count = 2
-    if status == "passed":
+    count = 1
+    if status in ("passed", "baseline_only"):
         samples = {k: [] for k in pools}
         orders = []
         for j in range(2 * len(cpus)):
@@ -491,20 +507,27 @@ def evaluate(case, label, xs, oracle, pools, cpus, n, index):
                 order.reverse()
             core = cpus[j % len(cpus)]
             orders.append((core, order))
+            count += n + 1  # Include the warmup on each worker.
             for name in order:
-                block = call(pools[name], timed, core, n)
-                if len(block) != n or min(block) <= 0:
+                block, reply = call(pools[name], timed, core, n)
+                if len(block) != n or any(type(t) is not int or t <= 0 for t in block):
                     raise ValueError("Invalid timing block")
+                if judge(case, ref, reply, digest, count) != outcomes[name]:
+                    raise ValueError(f"Changed timed result or route in {case} {label} {name}")
                 samples[name].append(block)
-            count += n + 1
-        speed = median(
+        ratio = median(
             median(a) / median(c)
             for a, c in zip(samples["baseline"], samples["candidate"], strict=True)
         )
-        row.update(orders=orders, ns=samples, speed=speed)
+        row.update(orders=orders, ns=samples)
+        row["speed" if status == "passed" else "diagnostic_ratio"] = ratio
+    count += 1  # Final untimed observation.
+    row["hits"] = {}
     for name, pool in pools.items():
-        if judge(case, ref, call(pool, observe, cpu), digest, count) != outcomes[name]:
+        final = call(pool, observe, cpu)
+        if judge(case, ref, final, digest, count) != outcomes[name]:
             raise ValueError(f"Changed output or route in {case} {label} {name}")
+        row["hits"][name] = final[3]
     row["calls_per_build"] = count
     return row
 
@@ -516,6 +539,7 @@ def run(opts):
         "numpy": np.__version__,
         "packages": {},
         "rounds": opts.rounds,
+        "pinned_output": os.getenv("ASNUMPY_910_PINNED_OUTPUT") == "1",
         "rows": [],
     }
     rows = report["rows"]
