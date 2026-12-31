@@ -37,6 +37,7 @@ extern "C" int AsNumpyLaunchTile(void**, void*, uint32_t, uint32_t, uint32_t, ui
 extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                     uint64_t, uint64_t, float, float, float, uint32_t, float);
 extern "C" int AsNumpyVectorNormalize(void*, void*, void*, uint32_t, uint32_t);
+extern "C" int AsNumpyRelativeMean(void*, void*, void*, uint32_t, float);
 extern "C" int AsNumpyRealPower(void*, void*, uint32_t);
 extern "C" uint32_t AsNumpyMatrixWorkspace(uint32_t, uint32_t);
 extern "C" int AsNumpyLaunchMatrixMean(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -316,6 +317,14 @@ py::object DispatchProgram(const Array& x, const Array& a, const Array& b, const
     NPUArray result(reduce ? std::vector<int64_t>{1} : x.shape, ACL_FLOAT);
     if (!SupportsArray(result))
         return py::none();
+    // Exact register sequence: r6 = x - a, r7 = r6 / x, r8 = abs(r7).
+    // Only one-tile FP32 vectors can finish the mean on the same core.
+    if (reduce == 1 && n <= 2048 && instructions.size() == 3 && instructions[0] == 0x101 && instructions[1] == 0x063 &&
+        instructions[2] == 0x774) {
+        const int rc =
+            AsNumpyRelativeMean(x.device_address(), a.device_address(), result.device_address(), n, finalScale);
+        return Finish(rc, std::move(result));
+    }
     // The default stream synchronizes before device storage leaves this scope.
     std::optional<NPUArray> parts;
     if (reduce) {

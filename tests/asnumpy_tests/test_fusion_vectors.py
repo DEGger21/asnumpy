@@ -95,7 +95,7 @@ def test_real_power_fresh_result(shape):
     np.testing.assert_array_equal(run(x).to_numpy(), np.square(x))
 
 
-@pytest.mark.parametrize("n", [7, 127, 8193, 65536, 1048576])
+@pytest.mark.parametrize("n", [1, 7, 127, 2047, 2048, 2049, 8193, 65536, 1048576])
 def test_scaled_mean_preserves_singleton_and_mixed_upload(n):
     x = np.linspace(0.25, 1, n, dtype="f")
     y = np.linspace(-1, 1, n, dtype="f")
@@ -167,3 +167,24 @@ def test_native_declines_and_limits(monkeypatch):
     run = ap.compile(_normalize)
     run(x)
     assert "stable_vector" not in _kinds(run)
+
+
+@pytest.mark.parametrize("value", [0.0, -0.0, np.inf, np.nan])
+@pytest.mark.parametrize("same", [True, False])
+def test_relative_mean_preserves_nonfinite_values(value, same):
+    x = np.ones(65, dtype="f")
+    x[-1] = value
+    y = x if same else np.full_like(x, 0.5)
+    with np.errstate(all="ignore"):
+        expected = np.abs((x - y) / x).mean(keepdims=True) * 100
+    result = ap.compile(_scaled)(x, y).to_numpy()
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_relative_mean_register_order_and_scale():
+    x = np.linspace(0.25, 1.5, 257, dtype="f")
+    y = np.linspace(1.5, 0.5, 257, dtype="f")
+    for denominator, div in ((x, 0x063), (y, 0x163)):
+        expected = np.abs((x - y) / denominator).mean(keepdims=True) * -3.5
+        result = _core._scaled_mean((x, y), (0x101, div, 0x774), (), -3.5)
+        np.testing.assert_allclose(result.to_numpy(), expected, rtol=5e-5, atol=5e-6)
