@@ -178,3 +178,13 @@ def vector_choice(shape, broadcast, arity, ops, reduce, constants=0):
     # previous hysteresis for flat vectors and map reductions.
     margin = 1.0 if broadcast else 1.1
     return "eager" if eager * margin < fused else "fused"
+
+
+def power_tile(elements):
+    """Stay within the measured range for a separate real power dispatch."""
+    return 1 <= elements <= 1 << 18
+
+
+def normalization_chunks(elements):
+    """One UB pass or three launches with two aligned statistics per chunk."""
+    return _ceil(elements, 8192) if 1 <= elements <= 1 << 20 else 0

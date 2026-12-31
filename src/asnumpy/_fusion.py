@@ -369,7 +369,7 @@ def _pack(nodes, shapes, group, reduce):
     return tuple(arrays), tuple(code), tuple(float.fromhex(nodes[i].attr[1]) for i in const)
 
 
-def _column_pattern(graph):
+def _column_pattern(graph, *, vector=False):
     """Match either x.std or NumPilot's two-pass expansion, including the shared producer."""
     nodes = graph.nodes
     root = nodes[-1]
@@ -387,7 +387,7 @@ def _column_pattern(graph):
         scale, coeff = nodes[scale].args
         if nodes[coeff] not in (
             _Node("unit", ()),
-            _Node("full", (), ((1, 1), float(1).hex())),
+            _Node("full", (), ((1,) if vector else (1, 1), float(1).hex())),
         ):
             return None
         offset = 1
@@ -985,6 +985,65 @@ def _tile_program(graph, shapes):
     return _Tile(tuple(arrays), tuple(code), constants, len(prefix))
 
 
+class _Special(NamedTuple):
+    kind: str
+    chunks: int = 0
+    scale: float = 1.0
+
+
+def _specialize(graph, shapes, steps, stable, ordered):
+    """Replace a complete, verified expression. Keep the old partition for declines."""
+    nodes = graph.nodes
+    if graph.arity == 1:
+        if (
+            len(nodes) == 3
+            and hasattr(_core, "_real_power")
+            and nodes[1] == _Node("absolute", (0,))
+            and nodes[2] == _Node("square", (1,))
+            and _fusion_cost.power_tile(math.prod(shapes[0]))
+        ):
+            return _Special("real_power")
+        if (stable or ordered) and len(shapes[0]) == 1 and nodes[-1].op == "divide":
+            chunks = _fusion_cost.normalization_chunks(shapes[0][0])
+            if (
+                chunks
+                and hasattr(_core, "_vector_normalize")
+                and _column_pattern(graph, vector=True) == 1
+            ):
+                return _Special("ordered_vector" if ordered else "stable_vector", chunks)
+    if len(steps) == 2 and nodes[-1].op == "multiply":
+        first, last = steps
+        if (
+            first.reduce == 1
+            and first.program
+            and nodes[first.output].op == "mean"
+            and not nodes[first.output].attr
+            and last.inputs == (first.output,)
+            and last.ops == ("multiply",)
+            and hasattr(_core, "_scaled_mean")
+        ):
+            a, b = nodes[-1].args
+            if a != first.output:
+                a, b = b, a
+            factor = nodes[b]
+            if a == first.output and factor.op == "full" and factor.attr[0] == (1,):
+                return _Special("scaled_mean", scale=float.fromhex(factor.attr[1]))
+    return None
+
+
+def _run_special(choice, args, steps):
+    if choice.kind == "real_power":
+        return _core._real_power(args[0])
+    if choice.kind == "scaled_mean":
+        step = steps[0]
+        return _core._scaled_mean(
+            tuple(args[i] for i in step.inputs), step.program, step.constants, choice.scale
+        )
+    if choice.kind == "ordered_vector" and np.getbufsize() != 8192:
+        return None
+    return _core._vector_normalize(args[0], choice.kind == "stable_vector")
+
+
 def _execute(graph, steps, inputs):
     values = list(inputs) + [None] * (len(graph.nodes) - len(inputs))
     for step in steps:
@@ -1052,6 +1111,7 @@ def compile(fn):
     counters = {"fused": 0, "fallback": 0}
     latest = ()
     latest_tile = None
+    latest_special = None
 
     templates = _template_cache(graph)
 
@@ -1062,9 +1122,10 @@ def compile(fn):
                 graph, shapes, stable=stable, cost=cost, templates=templates, numpy_fp32=numpy_fp32
             )
             tile = _tile_program(graph, shapes) if cost and len(steps) > 1 else None
-            return steps, tile
+            special = _specialize(graph, shapes, steps, stable, numpy_fp32) if cost else None
+            return steps, tile, special
         except ValueError:
-            return (), None
+            return (), None, None
 
     def checked_shapes(args):
         if len(args) != graph.arity or fn.__code__ is not code:
@@ -1100,7 +1161,8 @@ def compile(fn):
 
     @functools.wraps(fn)
     def run(*args, **kwargs):
-        nonlocal latest, latest_tile
+        nonlocal latest, latest_tile, latest_special
+        latest_special = None
         latest = ()
         latest_tile = None
         if (
@@ -1110,7 +1172,14 @@ def compile(fn):
             and hasattr(_core, "_fusion_shape")
         ):
             shapes = checked_shapes(args)
-            steps, tile = plan(shapes) if shapes is not None else ((), None)
+            steps, tile, special = plan(shapes) if shapes is not None else ((), None, None)
+            if special and (not graph.upload or ndarray.from_numpy == _UPLOAD):
+                raw = _run_special(special, args, steps)
+                if raw is not None:
+                    result = ndarray(raw)
+                    latest, latest_special = steps, special
+                    counters["fused"] += 1
+                    return result
             if steps:
                 single = steps[0]
                 if cost and (not graph.upload or ndarray.from_numpy == _UPLOAD):
@@ -1176,6 +1245,19 @@ def compile(fn):
         return fn(*args, **kwargs)
 
     def describe():
+        if latest_special:
+            item = {
+                "output": len(graph.nodes) - 1,
+                "inputs": tuple(range(graph.arity)),
+                "ops": tuple(
+                    n.op for n in graph.nodes[graph.arity :] if n.op not in ("full", "unit")
+                ),
+                "kind": latest_special.kind,
+                "groups": len(latest),
+            }
+            if latest_special.chunks:
+                item["chunks"] = latest_special.chunks
+            return [item]
         if latest_tile:
             return [
                 {

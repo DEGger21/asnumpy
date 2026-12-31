@@ -66,7 +66,7 @@ install(TARGETS _core
 option(ASNUMPY_ENABLE_FUSION "Build experimental Ascend C fusion kernels for 910B" OFF)
 if(ASNUMPY_ENABLE_FUSION)
     find_program(BISHENG_EXECUTABLE bisheng HINTS "${ASCEND_CANN_PATH}/bin" REQUIRED)
-    foreach(kernel IN ITEMS elementwise columns split)
+    foreach(kernel IN ITEMS elementwise columns split vector_normalize)
         set(src "${CMAKE_SOURCE_DIR}/csrc/fusion/${kernel}.asc")
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/asnumpy_${kernel}.o")
         add_custom_command(

@@ -33,7 +33,9 @@
 extern "C" int AsNumpyLaunchTile(void**, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const float*,
                                  uint32_t, uint32_t, const uint64_t*);
 extern "C" int AsNumpyLaunchProgram(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                                    uint64_t, uint64_t, float, float, float, uint32_t);
+                                    uint64_t, uint64_t, float, float, float, uint32_t, float);
+extern "C" int AsNumpyVectorNormalize(void*, void*, void*, uint32_t, uint32_t);
+extern "C" int AsNumpyRealPower(void*, void*, uint32_t);
 extern "C" uint32_t AsNumpyMatrixWorkspace(uint32_t, uint32_t);
 extern "C" int AsNumpyLaunchMatrixMean(void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
                                        uint64_t, uint64_t, float, float, float, uint32_t, float);
@@ -185,7 +187,8 @@ py::object Finish(int rc, NPUArray&& result) {
 // Validate the entire program here even when bypassing the Python graph planner.
 template <typename Array>
 py::object DispatchProgram(const Array& x, const Array& a, const Array& b, const std::vector<uint16_t>& instructions,
-                           std::vector<float> scalars, uint32_t reduce, std::optional<float> matrixScale) {
+                           std::vector<float> scalars, uint32_t reduce, std::optional<float> matrixScale,
+                           float finalScale = 1.0f) {
     if (instructions.empty() || instructions.size() > 8 || scalars.size() > 3 || reduce > 2 ||
         (!matrixScale && reduce && x.shape.size() != 1) || !SupportsArray(x) || !SupportsArray(a) ||
         !SupportsArray(b) || !Broadcastable(x, a) || !Broadcastable(x, b) || !Is910B()) {
@@ -246,7 +249,7 @@ py::object DispatchProgram(const Array& x, const Array& a, const Array& b, const
     const int rc =
         AsNumpyLaunchProgram(x.device_address(), a.device_address(), b.device_address(), result.device_address(),
                              reduce ? parts->device_address() : nullptr, n, width, repeat, mask, instructions.size(),
-                             words[0], words[1], scalars[0], scalars[1], scalars[2], reduce);
+                             words[0], words[1], scalars[0], scalars[1], scalars[2], reduce, finalScale);
     return Finish(rc, std::move(result));
 }
 
@@ -260,6 +263,69 @@ py::object UploadProgram(const py::tuple& args, const std::vector<uint16_t>& cod
     const auto* v = batch.values;
     return DispatchProgram(v[0], v[args.size() > 1 ? 1 : 0], v[args.size() > 2 ? 2 : 0], code, std::move(scalars),
                            reduce, scale);
+}
+
+// Apply the scalar only after the FP32 reduction and division.
+py::object ScaledMean(const py::tuple& args, const std::vector<uint16_t>& code, std::vector<float> scalars,
+                      float scale) {
+    Inputs batch;
+    if (args.size() > 3 || !std::isfinite(scale) || !batch.Read(args))
+        return py::none();
+    const auto* v = batch.values;
+    return DispatchProgram(v[0], v[args.size() > 1 ? 1 : 0], v[args.size() > 2 ? 2 : 0], code, std::move(scalars), 1,
+                           std::nullopt, scale);
+}
+
+py::object VectorNormalize(const py::object& input, bool stable) {
+    Inputs batch;
+    if (!batch.Read(py::make_tuple(input)))
+        return py::none();
+    const auto& x = batch.values[0];
+    if (x.shape.size() != 1 || x.tensorSize > (1u << 20))
+        return py::none();
+    NPUArray out(x.shape, ACL_FLOAT);
+    if (!SupportsArray(out))
+        return py::none();
+    std::optional<DeviceBuffer> workspace;
+    const size_t parts = (x.tensorSize + 8191) / 8192;
+    if (parts > 1) {
+        const size_t bytes = parts * 16 * sizeof(float);
+        workspace.emplace(asnumpy::DeviceMemoryPool::Allocate(bytes), bytes);
+        if (!workspace->data() || reinterpret_cast<uintptr_t>(workspace->data()) % 32)
+            return py::none();
+    }
+    const int rc = AsNumpyVectorNormalize(x.ptr, out.device_address(), workspace ? workspace->data() : nullptr,
+                                          x.tensorSize, stable);
+    return Finish(rc, std::move(out));
+}
+
+py::object RealPower(const py::object& value) {
+    if (!Is910B())
+        return py::none();
+    if (py::isinstance<NPUArray>(value)) {
+        const auto& input = value.cast<const NPUArray&>();
+        if (!SupportsArray(input))
+            return py::none();
+        NPUArray out(input.shape, ACL_FLOAT);
+        if (!SupportsArray(out))
+            return py::none();
+        const int rc = AsNumpyRealPower(input.device_address(), out.device_address(), input.tensorSize);
+        return Finish(rc, std::move(out));
+    }
+    if (!py::isinstance<py::array>(value))
+        return py::none();
+    auto x = py::reinterpret_borrow<py::array>(value);
+    if (!x.dtype().is(py::dtype::of<float>()) || !x.ndim() || !(x.flags() & py::array::c_style) || x.size() <= 0 ||
+        x.size() > (1 << 24))
+        return py::none();
+    std::vector<int64_t> shape(x.shape(), x.shape() + x.ndim());
+    NPUArray out(shape, ACL_FLOAT);
+    if (!SupportsArray(out))
+        return py::none();
+    const size_t bytes = out.tensorSize * sizeof(float);
+    ACL_RT_CHECK(aclrtMemcpy(out.device_address(), bytes, x.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE), "aclrtMemcpy");
+    const int rc = AsNumpyRealPower(out.device_address(), out.device_address(), out.tensorSize);
+    return Finish(rc, std::move(out));
 }
 
 py::object VectorTile(const py::tuple& args, const std::vector<uint16_t>& code, std::vector<float> scalars,
@@ -408,6 +474,9 @@ void bind_fusion(pybind11::module_& module) {
     module.def("_fusion_program", &RunProgram);
     module.def("_matrix_mean_program", &MatrixMeanProgram);
     module.def("_upload_program", &UploadProgram);
+    module.def("_vector_normalize", &VectorNormalize);
+    module.def("_real_power", &RealPower);
+    module.def("_scaled_mean", &ScaledMean);
     module.def("_vector_tile", &VectorTile);
     module.def("_fusion_shape", &FusionShape);
     module.def("_fusion_supported", [](const NPUArray& x) { return SupportsArray(x) && Is910B(); });

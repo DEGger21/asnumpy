@@ -108,7 +108,11 @@ def test_partition_numerics(policy, fn, n):
     np.testing.assert_allclose(out, fn(*args).to_numpy(), rtol=5e-5, atol=5e-6)
     assert compiled.fusion_info()["fused"] == 1
     if fn is _with_constant:
-        assert [s["kind"] for s in compiled.fusion_plan()] == ["map_reduce", "vector"]
+        steps = _fusion._schedule(_fusion._capture(fn), [(n,)] * len(xs), cost=True)
+        assert [s.reduce for s in steps] == [1, 0]
+        assert steps[1].ops == ("multiply",)
+        (plan,) = compiled.fusion_plan()
+        assert plan["kind"] == "scaled_mean" and plan["groups"] == len(steps)
     for v, x in zip(args, xs, strict=True):
         np.testing.assert_array_equal(v.to_numpy(), x)
 
